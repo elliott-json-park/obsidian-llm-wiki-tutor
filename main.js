@@ -1,5 +1,5 @@
 /*
- * LLM Wiki Tutor 1.0.2 — Obsidian plugin (built 2026-10-30)
+ * LLM Wiki Tutor 1.0.2 — Obsidian plugin (built 2026-11-21)
  * 소스: src/ (node scripts/build.js 로 이 파일을 만든다)
  * 고양이 렌더러는 Vault Pet (MIT) 에서 가져왔다.
  */
@@ -1112,12 +1112,12 @@ const A1 = {
       },
     },
     { do: 'act', motion: 'tsparkle' },
-    { say: { ko: '5. 그 관리를 AI 한테 맡기면 된다는 걸 알았어.||사용자는 글을 넣고 읽기만 하고, 분류하고 잇고 요약하는 건 AI 가 하는 거야.' } },
+    { say: { ko: '5. 그 관리를 AI 한테 맡기면 된다는 걸 알았어.||사용자는 재료를 고르고 방향을 정하고 질문하고, 분류하고 잇고 요약하는 건 AI 가 하는 거야.' } },
     {
       card: {
         title: { ko: '5. LLM Wiki 가 뭐냐면' },
         body: {
-          ko: 'AI 가 관리해 주는 개인 위키를 **LLM Wiki** 라고 해. LLM 은 ChatGPT 나 클로드 같은 AI 를 가리키는 말이야. 2026년 4월에 AI 연구자 **안드레 카파시(Andrej Karpathy)**가 이 방법을 글로 소개하면서 널리 알려졌어.\n\n여기서 중요한 건 AI 가 얼마나 똑똑하냐가 아니라 **AI 가 읽을 거리가 있느냐**야. 사용자가 평소에 어떤 식으로 일하는지, 어떤 일을 왜 그렇게 정했는지, 지금 어떤 상황인지. 이런 **사용자의 일과 맥락에 대한 기록**이 있어야 AI 가 사용자에게 맞는 답을 줄 수 있어.\n\n똑같은 질문에도 AI 답이 뻔하게 느껴질 때가 있지? 대개 AI 가 사용자에 대해 읽을 기록이 없어서 그래.',
+          ko: 'AI 가 관리해 주는 개인 위키를 **LLM Wiki** 라고 해. LLM 은 ChatGPT 나 클로드 같은 AI 를 가리키는 말이야. 2026년 4월에 AI 연구자 **안드레 카파시(Andrej Karpathy)**가 이 방법을 글로 소개하면서 널리 알려졌어.\n\n카파시 글의 핵심은 **정리한 결과가 쌓인다**는 거야. AI 가 질문에 답하고 끝나는 게 아니라, 정리한 내용을 위키에 노트로 남기고 새 글이 들어올 때마다 고쳐 나가. 사람이 하다 지치던 관리를 AI 가 맡는 거지.\n\n여기에 이 수업이 하나 덧붙이고 싶은 게 있어. 위키가 쓸모 있으려면 **AI 가 읽을 거리**가 있어야 해. 사용자가 평소에 어떤 식으로 일하는지, 어떤 일을 왜 그렇게 정했는지 같은 **사용자의 일과 맥락에 대한 기록**이 쌓여야 AI 가 사용자에게 맞는 답을 줄 수 있어. AI 답이 뻔하게 느껴지는 건 대개 읽을 기록이 없어서야.',
         },
         figure: { kind: 'roles', labels: { ko: ['사용자', '글을 넣고, 읽는다', 'AI', '분류 · 연결 · 요약'] } },
         buttons: [{ ko: '알았어' }],
@@ -1557,7 +1557,7 @@ const B0 = {
     { say: { ko: '여기가 **wiki 폴더**. AI 가 정리한 노트가 여기 쌓이고, AI 만 고쳐.||폴더 이름 왼쪽 화살표를 눌러 펼쳐 보면 지금은 index.md 랑 log.md 두 개만 있을 거야.' } },
     {
       say: {
-        ko: '**index.md** 는 wiki 에 어떤 노트가 있는지 한 줄씩 기록해 둔 **목차**야.||**log.md** 는 AI 가 언제 무슨 작업을 했는지 한 줄씩 남기는 **작업 기록**이야. 둘 다 AI 가 알아서 고쳐.',
+        ko: '**index.md** 는 wiki 에 어떤 노트가 있는지 한 줄씩 기록해 둔 **목차**야.||**log.md** 는 AI 가 언제 무슨 작업을 했는지 한 줄씩 남기는 **작업 기록**이야. index.md 는 AI 가 알아서 고치고, log.md 는 끝에 한 줄씩 덧붙이기만 해.',
       },
     },
     { do: 'point', anchor: 'file:practice:AGENTS.md', label: { ko: 'AGENTS.md' } },
@@ -1837,7 +1837,7 @@ const B5 = {
       card: {
         title: { ko: '잘 물어보는 요령' },
         body: {
-          ko: '1. **어디를 보라고 말해 줘.** 예: "raw 폴더에 있는 지난주 기록을 읽고"\n2. **답의 모양을 정해 줘.** 예: "표로 정리해 줘", "체크리스트로 만들어 줘"\n3. **"기록에 없으면 없다고 말해 줘"를 붙여.** 이 한 줄이 있으면 AI 가 없는 내용을 지어내는 걸 막을 수 있어.',
+          ko: '1. **어디를 보라고 말해 줘.** 예: "raw 폴더에 있는 지난주 기록을 읽고"\n2. **답의 모양을 정해 줘.** 예: "표로 정리해 줘", "체크리스트로 만들어 줘"\n3. **"기록에 없으면 없다고 말해 줘"를 붙여.** 이 한 줄이 있으면 AI 가 없는 내용을 지어내는 걸 크게 줄일 수 있어.',
         },
         buttons: [{ ko: '알았어' }],
       },
@@ -1857,7 +1857,7 @@ const B6 = {
   minutes: 6,
   title: { ko: '위키 청소 — lint' },
   intro: {
-    ko: '이번 시간엔 재료(raw 폴더 속 파일)를 하나 더 요리(ingest)한 다음, 노트가 쌓이면 생기는 문제를 AI 가 찾아서 고치는 작업(lint)을 볼 거야.',
+    ko: '이번 시간엔 재료(raw 폴더 속 파일)를 하나 더 요리(ingest)한 다음, 노트가 쌓이면 생기는 문제를 AI 가 찾아 알려 주고, 사용자가 좋다고 하면 고치는 작업(lint)을 볼 거야.',
   },
   steps: [
     { say: { ko: '재료(raw 폴더 속 파일)를 하나 더 넣고 요리(ingest)해 보자. 이번 건 "AI 한테 시키는 법"에 대한 글이야.||이번에도 확인 창이 두 번 뜰 거야. 재료(raw 폴더 속 파일) 넣기 한 번, 요리(ingest) 한 번. 둘 다 "만들기"를 눌러 줘.' } },
@@ -1871,7 +1871,7 @@ const B6 = {
     },
     {
       say: {
-        ko: '이런 걸 찾아서 고치는 작업을 **lint** 라고 해. 원래는 프로그램 코드에서 실수를 찾아 주는 도구 이름이야.||앞으로 이 작업을 **위키 청소(lint)**라고 부를게.||이걸로 AI 가 하는 일 세 가지가 다 나왔어. 1. 요리(ingest) 2. 물어보기(query) 3. 위키 청소(lint).',
+        ko: '이런 걸 찾아서 알려 주는 작업을 **lint** 라고 해. 원래는 프로그램 코드에서 실수를 찾아 주는 도구 이름이야.||AI 는 찾은 걸 먼저 보여 주고, 사용자가 "고쳐 줘" 하면 그때 고쳐. 무엇을 고칠지는 사용자가 정하는 거야.||앞으로 이 작업을 **위키 청소(lint)**라고 부를게.||이걸로 AI 가 하는 일 세 가지가 다 나왔어. 1. 요리(ingest) 2. 물어보기(query) 3. 위키 청소(lint).',
       },
       figure: OPS_FIG,
     },
@@ -1904,16 +1904,16 @@ const B7 = {
     { do: 'point', anchor: 'file:practice:AGENTS.md', label: { ko: 'AGENTS.md' } },
     {
       say: {
-        ko: '이런 상황이라고 해 보자. 개념 폴더(concepts)의 노트를 읽어 보니 한 줄 요약만으로는 감이 잘 안 와. 그래서 개념 노트를 정리하는 형식을 바꾸고 싶어.||그럴 땐 노트를 하나하나 고쳐 달라고 하지 말고, AGENTS.md 에 이 규칙을 더하면 돼. "개념 노트마다 **예시** 칸을 두고, 일상에서 볼 수 있는 예시를 하나 적는다."||확인 창이 두 번 뜰 거야. 규칙 더하기 한 번, 다시 요리(ingest) 한 번. 둘 다 "만들기"를 눌러 줘.',
+        ko: '이런 상황이라고 해 보자. 개념 폴더(concepts)의 노트를 읽어 보니 한 줄 요약만으로는 감이 잘 안 와. 그래서 개념 노트를 정리하는 형식을 바꾸고 싶어.||그럴 땐 노트를 하나하나 고쳐 달라고 하지 말고, AGENTS.md 에 이 규칙을 더하면 돼. "개념 노트마다 **예시** 칸을 두고, 일상에서 볼 수 있는 예시를 하나 적는다."||그다음 AI 에게 "바뀐 규칙대로 기존 개념 노트를 다시 정리해 줘"라고 부탁해. 요리(ingest)는 새 재료를 넣을 때 하는 일이라, 이미 있는 노트를 새 규칙에 맞추는 건 이렇게 따로 부탁해야 해.||확인 창이 두 번 뜰 거야. 규칙 더하기 한 번, 기존 노트 다시 정리 한 번. 둘 다 "만들기"를 눌러 줘.',
       },
     },
     { do: 'unpoint' },
     { replay: 'schema' },
     {
       say: {
-        ko: 'AGENTS.md 에 한 줄 더했을 뿐인데 개념 노트가 전부 바뀌었지? 개념 폴더(concepts)의 노트를 아무거나 열어서 맨 아래 **예시** 칸을 봐.||노트를 하나하나 고칠 필요 없이, 규칙만 바꾸고 다시 요리(ingest)하면 돼.||AI 가 원하는 대로 안 해 줄 때도 매번 말로 부탁하기보다 규칙 파일에 기록해 두는 게 좋아. 규칙 파일은 쓰면서 조금씩 다듬어 가는 거야.',
+        ko: 'AGENTS.md 에 한 줄 더했을 뿐인데 개념 노트가 전부 바뀌었지? 개념 폴더(concepts)의 노트를 아무거나 열어서 맨 아래 **예시** 칸을 봐.||노트를 하나하나 고칠 필요 없이, 규칙을 바꾸고 "기존 노트도 새 규칙대로 다시 정리해 줘" 한마디면 돼. 앞으로 요리(ingest)해서 생기는 새 노트에는 처음부터 이 규칙이 적용돼.||AI 가 원하는 대로 안 해 줄 때도 매번 말로 부탁하기보다 규칙 파일에 기록해 두는 게 좋아. 규칙 파일은 쓰면서 조금씩 다듬어 가는 거야.',
       },
-      figure: { kind: 'ops', labels: { ko: ['규칙 한 줄 추가', '다시 요리', '노트가 전부 바뀜'] } },
+      figure: { kind: 'ops', labels: { ko: ['규칙 한 줄 추가', '기존 노트 다시 정리', '노트가 전부 바뀜'] } },
     },
     {
       quiz: {
@@ -1993,7 +1993,7 @@ const B8 = {
       card: {
         title: { ko: '다음에 쓸 도구' },
         body: {
-          ko: '이 연습 폴더를 그대로 계속 써도 되고, 더 본격적인 도구로 옮겨 가도 돼.\n\n1. **Karpathy LLM Wiki 플러그인**: 옵시디언 설정의 커뮤니티 플러그인에서 설치할 수 있어. 위키 폴더를 이 연습 폴더의 `wiki` 로 지정하면 지금까지 만든 노트에 이어서 쓸 수 있어.\n2. **클로드 데스크톱 앱**: 볼트 폴더를 연결해 두면 "ingest 해 줘" 한마디로 요리(ingest)할 수 있어.\n\n나는 화면 아래에 계속 있을게. 가끔 "오늘 세 줄 기록했어?" 하고 물어볼 거야.',
+          ko: '이 연습 폴더를 그대로 계속 써도 되고, 더 본격적인 도구로 옮겨 가도 돼.\n\n1. **Karpathy LLM Wiki 플러그인**: 카파시의 LLM Wiki 아이디어를 구현한 커뮤니티 플러그인이야. 이름에 카파시가 들어가지만 카파시가 직접 만든 건 아니야. 옵시디언 설정의 커뮤니티 플러그인에서 설치할 수 있어. 위키 폴더를 이 연습 폴더의 `wiki` 로 지정하면 지금까지 만든 노트에 이어서 쓸 수 있어.\n2. **클로드 데스크톱 앱**: 볼트 폴더를 연결해 두면 "ingest 해 줘" 한마디로 요리(ingest)할 수 있어.\n\n나는 화면 아래에 계속 있을게. 가끔 "오늘 세 줄 기록했어?" 하고 물어볼 거야.',
         },
         buttons: [{ ko: '고마워' }],
       },
@@ -2066,17 +2066,18 @@ module.exports = {
   '4. 정리하다 지친다': '4. Burning out on organizing',
   '메모 정리가 오래 못 가는 건 대부분 **관리하는 일** 때문이야.\n\n새 글이 들어올 때마다 어디에 넣을지 고르고, 관련 있는 글끼리 이어 주고, 오래된 내용을 고치는 일. 이걸 사람이 다 하려고 하면 금방 지쳐.': 'Note systems usually fall apart because of **the upkeep**.\n\nEvery time something new comes in, you pick where it goes, connect it to related notes, and fix what\'s gone out of date. Try to do all of that yourself and you\'ll burn out fast.',
   '4. 정리가 멈추는 이유 — **관리**(분류 · 연결 · 고치기)가 힘들어서': '4. Why organizing stalls — **upkeep** (sorting · linking · fixing) is hard work',
-  '5. 그 관리를 AI 한테 맡기면 된다는 걸 알았어.||사용자는 글을 넣고 읽기만 하고, 분류하고 잇고 요약하는 건 AI 가 하는 거야.': '5. Then I learned you can hand that upkeep to an AI.||You just add writing and read. Sorting, linking, and summarizing is the AI\'s job.',
+  '5. 그 관리를 AI 한테 맡기면 된다는 걸 알았어.||사용자는 재료를 고르고 방향을 정하고 질문하고, 분류하고 잇고 요약하는 건 AI 가 하는 거야.': '5. Then I learned you can hand that upkeep to an AI.||You pick the ingredients, set the direction and ask the questions. Sorting, linking, and summarizing is the AI\'s job.',
   '## 해결: LLM Wiki': '## The fix: LLM Wiki',
   '**LLM Wiki** — 관리는 AI, 사용자는 넣고 읽기': '**LLM Wiki** — the AI does the upkeep, you add and read',
   '5. LLM Wiki 가 뭐냐면': '5. So what\'s an LLM Wiki?',
-  'AI 가 관리해 주는 개인 위키를 **LLM Wiki** 라고 해. LLM 은 ChatGPT 나 클로드 같은 AI 를 가리키는 말이야. 2026년 4월에 AI 연구자 **안드레 카파시(Andrej Karpathy)**가 이 방법을 글로 소개하면서 널리 알려졌어.\n\n여기서 중요한 건 AI 가 얼마나 똑똑하냐가 아니라 **AI 가 읽을 거리가 있느냐**야. 사용자가 평소에 어떤 식으로 일하는지, 어떤 일을 왜 그렇게 정했는지, 지금 어떤 상황인지. 이런 **사용자의 일과 맥락에 대한 기록**이 있어야 AI 가 사용자에게 맞는 답을 줄 수 있어.\n\n똑같은 질문에도 AI 답이 뻔하게 느껴질 때가 있지? 대개 AI 가 사용자에 대해 읽을 기록이 없어서 그래.': 'A personal wiki that an AI maintains for you is called an **LLM Wiki**. LLM refers to AIs like ChatGPT or Claude. The idea spread widely after AI researcher **Andrej Karpathy** wrote it up in April 2026.\n\nWhat matters here isn\'t how smart the AI is, but **whether it has something to read**. How you usually work, why you decided things the way you did, what\'s going on right now. The AI needs **records of your work and context** like these to give you answers that fit you.\n\nEver notice the AI giving you generic answers to the same question? Usually that\'s because it has no records about you to read.',
+  'AI 가 관리해 주는 개인 위키를 **LLM Wiki** 라고 해. LLM 은 ChatGPT 나 클로드 같은 AI 를 가리키는 말이야. 2026년 4월에 AI 연구자 **안드레 카파시(Andrej Karpathy)**가 이 방법을 글로 소개하면서 널리 알려졌어.\n\n카파시 글의 핵심은 **정리한 결과가 쌓인다**는 거야. AI 가 질문에 답하고 끝나는 게 아니라, 정리한 내용을 위키에 노트로 남기고 새 글이 들어올 때마다 고쳐 나가. 사람이 하다 지치던 관리를 AI 가 맡는 거지.\n\n여기에 이 수업이 하나 덧붙이고 싶은 게 있어. 위키가 쓸모 있으려면 **AI 가 읽을 거리**가 있어야 해. 사용자가 평소에 어떤 식으로 일하는지, 어떤 일을 왜 그렇게 정했는지 같은 **사용자의 일과 맥락에 대한 기록**이 쌓여야 AI 가 사용자에게 맞는 답을 줄 수 있어. AI 답이 뻔하게 느껴지는 건 대개 읽을 기록이 없어서야.': 'A personal wiki that an AI maintains for you is called an **LLM Wiki**. LLM refers to AIs like ChatGPT or Claude. The idea spread widely after AI researcher **Andrej Karpathy** wrote it up in April 2026.\n\nThe core of Karpathy\'s piece is that **organized results build up**. The AI doesn\'t just answer a question and move on: it keeps what it organized as notes in the wiki and updates them every time new writing comes in. It takes over the upkeep that used to wear people out.\n\nThis course wants to add one thing. For the wiki to be useful, **the AI needs something to read**. Records of how you usually work and why you decided things the way you did, **records of your work and context**, have to build up before the AI can give you answers that fit you. When AI answers feel generic, it\'s usually because there\'s nothing about you to read.',
   '사용자': 'You',
   '글을 넣고, 읽는다': 'Add writing, read',
   'AI': 'AI',
   '분류 · 연결 · 요약': 'Sort · link · summarize',
   '알았어': 'Got it',
   '카파시(Andrej Karpathy)가 2026년 4월에 소개': 'Introduced by Andrej Karpathy in April 2026',
+  '**핵심** — 정리한 결과가 쌓인다 (관리는 AI)': '**The core** — organized results build up (the AI does the upkeep)',
   '**AI 가 읽을 거리** — 사용자의 일 · 맥락 기록': '**Something for the AI to read** — records of your work · context',
   '여기서 말 하나를 정해 두자. AI 가 읽고 정리할 원래 글, 그러니까 사용자의 일과 맥락을 기록해 둔 글을 앞으로 **재료**라고 부를게.||재료는 B 코스에서 만들 **raw 폴더**에 모아 둘 거야. 그래서 앞으로 "재료"라고 하면 **raw 폴더 속 파일**을 말하는 거야.||직접 쓴 메모든 회의 기록이든 저장해 둔 기사든, AI 한테 넘겨줄 글이면 다 재료(raw 폴더 속 파일)가 될 수 있어.': 'Let\'s settle on a word here. The original writing the AI reads and organizes, meaning anything that records your work and context, I\'ll call an **ingredient** from now on.||We\'ll collect ingredients in the **raw folder** you\'ll make in course B. So from now on, "ingredient" means **a file in the raw folder**.||Notes you wrote yourself, meeting notes, saved articles: anything you hand to the AI can be an ingredient (a file in the raw folder).',
   '## 말 정하기': '## Words we use',
@@ -2255,9 +2256,9 @@ module.exports = {
   '여기가 **raw 폴더**야. 사용자가 AI 에게 줄 글은 전부 여기에 넣어. 이 파일들이 재료(raw 폴더 속 파일)야.||지금은 안내 파일 README.md 하나만 들어 있어.': 'This is the **raw folder**. Anything you want to give the AI goes in here. These files are your ingredients.||Right now there\'s just one guide file in it, README.md.',
   'wiki 폴더': 'wiki folder',
   '여기가 **wiki 폴더**. AI 가 정리한 노트가 여기 쌓이고, AI 만 고쳐.||폴더 이름 왼쪽 화살표를 눌러 펼쳐 보면 지금은 index.md 랑 log.md 두 개만 있을 거야.': 'This is the **wiki folder**. The notes the AI organizes pile up here, and only the AI edits them.||Click the arrow left of the folder name to expand it. For now there are just two files: index.md and log.md.',
-  '**index.md** 는 wiki 에 어떤 노트가 있는지 한 줄씩 기록해 둔 **목차**야.||**log.md** 는 AI 가 언제 무슨 작업을 했는지 한 줄씩 남기는 **작업 기록**이야. 둘 다 AI 가 알아서 고쳐.': '**index.md** is the **contents**: one line for each note in the wiki.||**log.md** is the **work log**: one line each time the AI does something, and when. The AI keeps both up to date on its own.',
+  '**index.md** 는 wiki 에 어떤 노트가 있는지 한 줄씩 기록해 둔 **목차**야.||**log.md** 는 AI 가 언제 무슨 작업을 했는지 한 줄씩 남기는 **작업 기록**이야. index.md 는 AI 가 알아서 고치고, log.md 는 끝에 한 줄씩 덧붙이기만 해.': '**index.md** is the **contents**: one line for each note in the wiki.||**log.md** is the **work log**: one line each time the AI does something, and when. The AI keeps index.md up to date, and only ever adds new lines to the end of log.md.',
   '**index.md** — 목차': '**index.md** — contents',
-  '**log.md** — 작업 기록 (둘 다 AI 가 갱신)': '**log.md** — work log (the AI updates both)',
+  '**log.md** — 작업 기록 (AI 가 덧붙이기만)': '**log.md** — work log (the AI only adds lines)',
   'AGENTS.md': 'AGENTS.md',
   '그리고 이게 **AGENTS.md**, 규칙 파일이야.||파일 탐색기에서 AGENTS.md 를 클릭해서 열어 봐. AI 가 할 일이 다 기록돼 있어.': 'And this is **AGENTS.md**, the rules file.||Click AGENTS.md in the File explorer to open it. Everything the AI has to do is written there.',
   '왼쪽 파일 탐색기의 연습 폴더 안에서 AGENTS.md 를 클릭해 봐.': 'Click AGENTS.md inside the practice folder in the File explorer on the left.',
@@ -2377,25 +2378,25 @@ module.exports = {
   '저장한 답은 wiki 폴더 안 답변 폴더(answers)에 들어가.||좋은 답을 이렇게 위키에 다시 넣어 두면, 다음에 물어볼 때 AI 가 그 답까지 같이 읽어. 쓸수록 위키가 좋아지는 이유야.||실제로 할 땐 AI 한테 "이 답 위키에 저장해 줘"라고 말하면 돼.': 'Saved answers go into the answers folder (answers) inside the wiki folder.||When you put good answers back into the wiki like this, the AI reads them too the next time you ask. That\'s why the wiki gets better the more you use it.||For real, just tell the AI "Save this answer to the wiki."',
   '좋은 답 → **답변 폴더(answers)** 에 저장 → 다음 답이 좋아짐': 'Good answer → save to **answers folder (answers)** → better next answer',
   '잘 물어보는 요령': 'Tips for asking well',
-  '1. **어디를 보라고 말해 줘.** 예: "raw 폴더에 있는 지난주 기록을 읽고"\n2. **답의 모양을 정해 줘.** 예: "표로 정리해 줘", "체크리스트로 만들어 줘"\n3. **"기록에 없으면 없다고 말해 줘"를 붙여.** 이 한 줄이 있으면 AI 가 없는 내용을 지어내는 걸 막을 수 있어.': '1. **Tell it where to look.** E.g., "Read last week\'s notes in the raw folder and..."\n2. **Decide the shape of the answer.** E.g., "Put it in a table," "Make it a checklist."\n3. **Add "If it\'s not in my notes, say so."** That one line keeps the AI from making things up.',
+  '1. **어디를 보라고 말해 줘.** 예: "raw 폴더에 있는 지난주 기록을 읽고"\n2. **답의 모양을 정해 줘.** 예: "표로 정리해 줘", "체크리스트로 만들어 줘"\n3. **"기록에 없으면 없다고 말해 줘"를 붙여.** 이 한 줄이 있으면 AI 가 없는 내용을 지어내는 걸 크게 줄일 수 있어.': '1. **Tell it where to look.** E.g., "Read last week\'s notes in the raw folder and..."\n2. **Decide the shape of the answer.** E.g., "Put it in a table," "Make it a checklist."\n3. **Add "If it\'s not in my notes, say so."** That one line makes the AI far less likely to make things up.',
   '## 잘 물어보는 요령': '## Tips for asking well',
   '1) 어디를 볼지 말하기': '1) Say where to look',
   '2) 답 모양 정하기': '2) Decide the answer\'s shape',
   '3) "기록에 없으면 없다고"': '3) "If it\'s not in my notes, say so"',
   '위키 청소 — lint': 'Wiki cleanup — lint',
-  '이번 시간엔 재료(raw 폴더 속 파일)를 하나 더 요리(ingest)한 다음, 노트가 쌓이면 생기는 문제를 AI 가 찾아서 고치는 작업(lint)을 볼 거야.': 'This time we\'ll cook (ingest) one more ingredient, then watch the AI find and fix the problems that show up as notes pile up (lint).',
+  '이번 시간엔 재료(raw 폴더 속 파일)를 하나 더 요리(ingest)한 다음, 노트가 쌓이면 생기는 문제를 AI 가 찾아 알려 주고, 사용자가 좋다고 하면 고치는 작업(lint)을 볼 거야.': 'This time we\'ll cook (ingest) one more ingredient, then watch the AI find the problems that show up as notes pile up, report them to you, and fix them once you say OK (lint).',
   '재료(raw 폴더 속 파일)를 하나 더 넣고 요리(ingest)해 보자. 이번 건 "AI 한테 시키는 법"에 대한 글이야.||이번에도 확인 창이 두 번 뜰 거야. 재료(raw 폴더 속 파일) 넣기 한 번, 요리(ingest) 한 번. 둘 다 "만들기"를 눌러 줘.': 'Let\'s add one more ingredient and cook (ingest) it. This one is a piece on "How to make the AI do it."||The confirmation window will pop up twice again: once to add the ingredient, once to cook (ingest). Click "Create" both times.',
   '재료(raw 폴더 속 파일)가 쌓이면 꼭 생기는 문제가 세 가지 있어.||1. 글마다 말이 달라. 한 글은 "하루 세 줄", 다른 글은 "하루 한 줄" 하는 식으로. 새 재료(raw 폴더 속 파일)와 안 맞게 낡아 버린 내용도 생겨.||2. 다른 노트 어디에서도 링크되지 않은 노트가 생겨. 이런 노트를 **고아 노트**라고 해.||3. 여러 노트에서 말은 나오는데, 정작 그 개념을 설명하는 노트는 없어.': 'As ingredients pile up, three problems always show up.||1. Pieces say different things. One says "three lines a day," another says "one line a day." Some content also goes stale and no longer fits newer ingredients.||2. Some notes aren\'t linked from any other note. These are called **orphan notes**.||3. A term comes up in several notes, but there\'s no note that actually explains that concept.',
   '## 쌓이면 생기는 문제': '## Problems as notes pile up',
   '1. 어긋난 말 · 낡은 내용': '1. Mismatched wording · stale content',
   '2. **고아 노트** — 아무도 링크 안 함': '2. **Orphan notes** — nothing links to them',
   '3. 빠진 개념 노트': '3. Missing concept notes',
-  '이런 걸 찾아서 고치는 작업을 **lint** 라고 해. 원래는 프로그램 코드에서 실수를 찾아 주는 도구 이름이야.||앞으로 이 작업을 **위키 청소(lint)**라고 부를게.||이걸로 AI 가 하는 일 세 가지가 다 나왔어. 1. 요리(ingest) 2. 물어보기(query) 3. 위키 청소(lint).': 'Finding and fixing these is called **lint**. It\'s originally the name of a tool that finds mistakes in program code.||From now on I\'ll call it **wiki cleanup (lint)**.||That covers all three jobs the AI does: 1. cooking (ingest) 2. asking (query) 3. wiki cleanup (lint).',
+  '이런 걸 찾아서 알려 주는 작업을 **lint** 라고 해. 원래는 프로그램 코드에서 실수를 찾아 주는 도구 이름이야.||AI 는 찾은 걸 먼저 보여 주고, 사용자가 "고쳐 줘" 하면 그때 고쳐. 무엇을 고칠지는 사용자가 정하는 거야.||앞으로 이 작업을 **위키 청소(lint)**라고 부를게.||이걸로 AI 가 하는 일 세 가지가 다 나왔어. 1. 요리(ingest) 2. 물어보기(query) 3. 위키 청소(lint).': 'Finding these and reporting them is called **lint**. It\'s originally the name of a tool that finds mistakes in program code.||The AI shows you what it found first, and fixes things only when you say "Fix it." You decide what gets fixed.||From now on I\'ll call it **wiki cleanup (lint)**.||That covers all three jobs the AI does: 1. cooking (ingest) 2. asking (query) 3. wiki cleanup (lint).',
   'ingest · 요리': 'ingest · cooking',
   'query · 물어보기': 'query · asking',
   'lint · 위키 청소': 'lint · wiki cleanup',
   '## 위키 청소(lint)': '## Wiki cleanup (lint)',
-  '위 문제를 찾아 고치기': 'Find and fix the problems above',
+  '위 문제를 찾아 알림 → 사용자가 좋다고 하면 고침': 'Find the problems above and report → fix once you say OK',
   '**AI 의 일 세 가지** — ingest · query · lint': '**The AI\'s three jobs** — ingest · query · lint',
   '지금 위키를 청소해 볼게. 결과가 뜨면 읽어 보고 "고쳐 줘"를 눌러 줘.': 'Let me clean up the wiki now. When the results appear, read them and click "Fix it."',
   '청소는 매일 할 필요 없어. 노트가 꽤 쌓였다 싶을 때 한 번씩 하면 돼.||청소할 때 AI 가 "이런 재료(raw 폴더 속 파일)를 더 넣어 보면 좋겠다", "이런 걸 물어보면 좋겠다" 하고 추천해 주기도 해.': 'You don\'t need to clean up every day. Just do it once in a while, when the notes have piled up a fair bit.||While cleaning up, the AI may also suggest things like "it\'d be good to add ingredients like this" or "try asking about this."',
@@ -2410,13 +2411,13 @@ module.exports = {
   '마지막으로 배울 건 AI 가 일하는 방식을 바꾸는 방법이야.||방법은 간단해. 규칙 파일 AGENTS.md 에 원하는 규칙을 한 줄 기록하면 돼.': 'The last thing to learn is how to change the way the AI works.||It\'s simple. Write the rule you want as one line in the rules file, AGENTS.md.',
   '## 규칙 바꾸기': '## Changing the rules',
   'AI 일하는 방식 바꾸기 → **AGENTS.md 에 규칙 한 줄**': 'Change how the AI works → **one rule line in AGENTS.md**',
-  '이런 상황이라고 해 보자. 개념 폴더(concepts)의 노트를 읽어 보니 한 줄 요약만으로는 감이 잘 안 와. 그래서 개념 노트를 정리하는 형식을 바꾸고 싶어.||그럴 땐 노트를 하나하나 고쳐 달라고 하지 말고, AGENTS.md 에 이 규칙을 더하면 돼. "개념 노트마다 **예시** 칸을 두고, 일상에서 볼 수 있는 예시를 하나 적는다."||확인 창이 두 번 뜰 거야. 규칙 더하기 한 번, 다시 요리(ingest) 한 번. 둘 다 "만들기"를 눌러 줘.': 'Say this happens: you read the notes in the concepts folder (concepts), and a one-line summary isn\'t quite enough to get the idea. So you want to change how concept notes are formatted.||Instead of asking it to fix the notes one by one, add this rule to AGENTS.md: "Give every concept note an **Example** section with one example from everyday life."||The confirmation window will pop up twice: once to add the rule, once to cook (ingest) again. Click "Create" both times.',
+  '이런 상황이라고 해 보자. 개념 폴더(concepts)의 노트를 읽어 보니 한 줄 요약만으로는 감이 잘 안 와. 그래서 개념 노트를 정리하는 형식을 바꾸고 싶어.||그럴 땐 노트를 하나하나 고쳐 달라고 하지 말고, AGENTS.md 에 이 규칙을 더하면 돼. "개념 노트마다 **예시** 칸을 두고, 일상에서 볼 수 있는 예시를 하나 적는다."||그다음 AI 에게 "바뀐 규칙대로 기존 개념 노트를 다시 정리해 줘"라고 부탁해. 요리(ingest)는 새 재료를 넣을 때 하는 일이라, 이미 있는 노트를 새 규칙에 맞추는 건 이렇게 따로 부탁해야 해.||확인 창이 두 번 뜰 거야. 규칙 더하기 한 번, 기존 노트 다시 정리 한 번. 둘 다 "만들기"를 눌러 줘.': 'Say this happens: you read the notes in the concepts folder (concepts), and a one-line summary isn\'t quite enough to get the idea. So you want to change how concept notes are formatted.||Instead of asking it to fix the notes one by one, add this rule to AGENTS.md: "Give every concept note an **Example** section with one example from everyday life."||Then ask the AI: "Re-tidy the existing concept notes to follow the new rule." Cooking (ingest) is for new ingredients, so getting existing notes to match a new rule is something you ask for separately like this.||The confirmation window will pop up twice: once to add the rule, once to re-tidy the existing notes. Click "Create" both times.',
   '예: 개념 노트에 **예시** 칸을 두는 규칙': 'E.g., a rule to give concept notes an **Example** section',
-  'AGENTS.md 에 한 줄 더했을 뿐인데 개념 노트가 전부 바뀌었지? 개념 폴더(concepts)의 노트를 아무거나 열어서 맨 아래 **예시** 칸을 봐.||노트를 하나하나 고칠 필요 없이, 규칙만 바꾸고 다시 요리(ingest)하면 돼.||AI 가 원하는 대로 안 해 줄 때도 매번 말로 부탁하기보다 규칙 파일에 기록해 두는 게 좋아. 규칙 파일은 쓰면서 조금씩 다듬어 가는 거야.': 'Just one line added to AGENTS.md, and every concept note changed, right? Open any note in the concepts folder (concepts) and look at the **Example** section at the bottom.||No need to edit notes one by one. Just change the rule and cook (ingest) again.||Even when the AI doesn\'t do what you want, it\'s better to write it down in the rules file than to ask in words every time. You refine the rules file little by little as you use it.',
+  'AGENTS.md 에 한 줄 더했을 뿐인데 개념 노트가 전부 바뀌었지? 개념 폴더(concepts)의 노트를 아무거나 열어서 맨 아래 **예시** 칸을 봐.||노트를 하나하나 고칠 필요 없이, 규칙을 바꾸고 "기존 노트도 새 규칙대로 다시 정리해 줘" 한마디면 돼. 앞으로 요리(ingest)해서 생기는 새 노트에는 처음부터 이 규칙이 적용돼.||AI 가 원하는 대로 안 해 줄 때도 매번 말로 부탁하기보다 규칙 파일에 기록해 두는 게 좋아. 규칙 파일은 쓰면서 조금씩 다듬어 가는 거야.': 'Just one line added to AGENTS.md, and every concept note changed, right? Open any note in the concepts folder (concepts) and look at the **Example** section at the bottom.||No need to edit notes one by one. Change the rule and say "Re-tidy the existing notes to follow the new rule," and that\'s it. New notes from future cooking (ingest) follow the rule from the start.||Even when the AI doesn\'t do what you want, it\'s better to write it down in the rules file than to ask in words every time. You refine the rules file little by little as you use it.',
   '규칙 한 줄 추가': 'Add one rule line',
-  '다시 요리': 'Cook again',
+  '기존 노트 다시 정리': 'Re-tidy existing notes',
   '노트가 전부 바뀜': 'Every note changes',
-  '규칙 바꾸고 다시 요리 → 노트 전부 반영': 'Change the rule, cook again → every note updated',
+  '규칙 바꾸고 "다시 정리해 줘" → 기존 노트도 반영': 'Change the rule, ask to re-tidy → existing notes updated too',
   '매번 말로 부탁 ✕ → 규칙 파일에 기록': 'Asking in words every time ✕ → write it in the rules file',
   'AI 가 노트 쓰는 방식을 바꾸고 싶으면?': 'What if you want to change how the AI writes notes?',
   'AGENTS.md 에 규칙을 적는다': 'Write a rule in AGENTS.md',
@@ -2448,10 +2449,10 @@ module.exports = {
   '3. 처음엔 재료를 하나씩': '3. One ingredient at a time at first',
   '4. 한 달에 한 번 꺼내 쓰기': '4. Get something back once a month',
   '다음에 쓸 도구': 'Tools to use next',
-  '이 연습 폴더를 그대로 계속 써도 되고, 더 본격적인 도구로 옮겨 가도 돼.\n\n1. **Karpathy LLM Wiki 플러그인**: 옵시디언 설정의 커뮤니티 플러그인에서 설치할 수 있어. 위키 폴더를 이 연습 폴더의 `wiki` 로 지정하면 지금까지 만든 노트에 이어서 쓸 수 있어.\n2. **클로드 데스크톱 앱**: 볼트 폴더를 연결해 두면 "ingest 해 줘" 한마디로 요리(ingest)할 수 있어.\n\n나는 화면 아래에 계속 있을게. 가끔 "오늘 세 줄 기록했어?" 하고 물어볼 거야.': 'You can keep using this practice folder as is, or move on to more full-fledged tools.\n\n1. **Karpathy LLM Wiki plugin**: install it from Community plugins in Obsidian\'s Settings. Set its wiki folder to this practice folder\'s `wiki` and you can pick up right where your notes left off.\n2. **Claude desktop app**: connect your vault folder, and just saying "Run ingest" is enough to cook (ingest).\n\nI\'ll stay at the bottom of your screen. Every now and then I\'ll ask, "Did you write your three lines today?"',
+  '이 연습 폴더를 그대로 계속 써도 되고, 더 본격적인 도구로 옮겨 가도 돼.\n\n1. **Karpathy LLM Wiki 플러그인**: 카파시의 LLM Wiki 아이디어를 구현한 커뮤니티 플러그인이야. 이름에 카파시가 들어가지만 카파시가 직접 만든 건 아니야. 옵시디언 설정의 커뮤니티 플러그인에서 설치할 수 있어. 위키 폴더를 이 연습 폴더의 `wiki` 로 지정하면 지금까지 만든 노트에 이어서 쓸 수 있어.\n2. **클로드 데스크톱 앱**: 볼트 폴더를 연결해 두면 "ingest 해 줘" 한마디로 요리(ingest)할 수 있어.\n\n나는 화면 아래에 계속 있을게. 가끔 "오늘 세 줄 기록했어?" 하고 물어볼 거야.': 'You can keep using this practice folder as is, or move on to more full-fledged tools.\n\n1. **Karpathy LLM Wiki plugin**: a community plugin that implements Karpathy\'s LLM Wiki idea. Karpathy\'s name is in the title, but it wasn\'t made by Karpathy. Install it from Community plugins in Obsidian\'s Settings. Set its wiki folder to this practice folder\'s `wiki` and you can pick up right where your notes left off.\n2. **Claude desktop app**: connect your vault folder, and just saying "Run ingest" is enough to cook (ingest).\n\nI\'ll stay at the bottom of your screen. Every now and then I\'ll ask, "Did you write your three lines today?"',
   '고마워': 'Thanks',
   '## 다음 도구': '## Next tools',
-  'Karpathy LLM Wiki 플러그인 · 클로드 데스크톱 앱': 'Karpathy LLM Wiki plugin · Claude desktop app',
+  '커뮤니티 플러그인 Karpathy LLM Wiki · 클로드 데스크톱 앱': 'Karpathy LLM Wiki community plugin · Claude desktop app',
   '마지막으로 하나만. 지금까지는 "매일 세 줄"이라고 했지만, 세 줄은 습관을 만드는 시작일 뿐이야.||매일 기록하는 내용의 질이 높을수록, 그리고 "왜 그렇게 했는지", "그때 무슨 생각이었는지" 같은 맥락이 많이 기록될수록 AI 가 만들어 주는 위키도 훨씬 풍성해져.||세 줄로 시작해서, 익숙해지면 조금씩 더 자세히 기록해 봐. 네 위키는 네가 남긴 기록만큼 자라.': 'One last thing. I\'ve been saying "three lines a day," but three lines is just a start for building the habit.||The better the quality of what you write each day, and the more context you record, like "why I did it that way" or "what I was thinking then," the richer the wiki the AI builds for you.||Start with three lines, and once you\'re used to it, write in a bit more detail. Your wiki grows as much as the records you leave.',
   '## 위키를 키우는 법': '## How to grow your wiki',
   '세 줄은 시작일 뿐': 'Three lines is just the start',
@@ -2514,7 +2515,7 @@ const NOTES = {
     ['3. 금방 잊힌다', '3. **망각 곡선** — 몇 시간 안에 가장 많이 잊음 → 그날 기록'],
     ['4. 정리하다 지친다', '4. 정리가 멈추는 이유 — **관리**(분류 · 연결 · 고치기)가 힘들어서'],
     ['5. 그 관리를', ['## 해결: LLM Wiki', '**LLM Wiki** — 관리는 AI, 사용자는 넣고 읽기']],
-    ['5. LLM Wiki 가 뭐냐면', ['카파시(Andrej Karpathy)가 2026년 4월에 소개', '**AI 가 읽을 거리** — 사용자의 일 · 맥락 기록']],
+    ['5. LLM Wiki 가 뭐냐면', ['카파시(Andrej Karpathy)가 2026년 4월에 소개', '**핵심** — 정리한 결과가 쌓인다 (관리는 AI)', '**AI 가 읽을 거리** — 사용자의 일 · 맥락 기록']],
     ['여기서 말 하나를 정해 두자.', ['## 말 정하기', '**재료** — raw 폴더 속 파일 (AI 가 읽고 정리할 원래 글)']],
     ['여기에 오늘 알게 된 거나', ['## 매일 할 일', '**세 줄** — 한 일 · 알게 된 것 · 메모']],
     ['됐다! 하루에', '**자동 저장** — 옵시디언엔 저장 버튼이 없다'],
@@ -2547,7 +2548,7 @@ const NOTES = {
   B0: [
     ['raw · wiki · AGENTS.md', ['## 위키를 이루는 세 가지', '1. **raw 폴더** — 사용자가 재료를 넣는 곳. AI 는 읽기만', '2. **wiki 폴더** — AI 만 고치는 노트', '3. **AGENTS.md** — AI 규칙 파일 (AI 가 먼저 읽음)']],
     ['이제 만들게.', ['## 같이 만드는 파일', '**README.md** — raw 폴더 안내. AI 가 가장 처음 읽음']],
-    ['**index.md** 는 wiki 에', ['**index.md** — 목차', '**log.md** — 작업 기록 (둘 다 AI 가 갱신)']],
+    ['**index.md** 는 wiki 에', ['**index.md** — 목차', '**log.md** — 작업 기록 (AI 가 덧붙이기만)']],
     ['천천히 읽어 봐.', 'AI 일하는 방식 바꾸기 → AGENTS.md 만 고치기'],
   ],
   B1: [
@@ -2577,19 +2578,19 @@ const NOTES = {
   ],
   B6: [
     ['재료(raw 폴더 속 파일)가 쌓이면 꼭', ['## 쌓이면 생기는 문제', '1. 어긋난 말 · 낡은 내용', '2. **고아 노트** — 아무도 링크 안 함', '3. 빠진 개념 노트']],
-    ['이런 걸 찾아서 고치는', ['## 위키 청소(lint)', '위 문제를 찾아 고치기', '**AI 의 일 세 가지** — ingest · query · lint']],
+    ['이런 걸 찾아서 알려 주는',['## 위키 청소(lint)', '위 문제를 찾아 알림 → 사용자가 좋다고 하면 고침', '**AI 의 일 세 가지** — ingest · query · lint']],
     ['청소는 매일 할 필요', '**주기** — 노트가 꽤 쌓였을 때 가끔'],
   ],
   B7: [
     ['마지막으로 배울 건', ['## 규칙 바꾸기', 'AI 일하는 방식 바꾸기 → **AGENTS.md 에 규칙 한 줄**']],
     ['이런 상황이라고 해 보자.', '예: 개념 노트에 **예시** 칸을 두는 규칙'],
-    ['AGENTS.md 에 한 줄 더했을 뿐인데', ['규칙 바꾸고 다시 요리 → 노트 전부 반영', '매번 말로 부탁 ✕ → 규칙 파일에 기록']],
+    ['AGENTS.md 에 한 줄 더했을 뿐인데', ['규칙 바꾸고 "다시 정리해 줘" → 기존 노트도 반영', '매번 말로 부탁 ✕ → 규칙 파일에 기록']],
   ],
   B8: [
     ['지금까지 본 요리', ['## 실제 AI 로 요리', '클로드 앱에 폴더 연결 / 복사 · 붙여넣기']],
     ['재료 하나 넣기', ['먼저 raw 폴더에 사용자 글 하나 넣기', '**AI 에게** — "AGENTS.md 읽고 raw 의 새 재료 ingest 해 줘"']],
     ['앞으로 할 일', ['## 앞으로 할 일', '1. 매일 세 줄', '2. 일주일에 한 번 요리(ingest)', '3. 처음엔 재료를 하나씩', '4. 한 달에 한 번 꺼내 쓰기']],
-    ['다음에 쓸 도구', ['## 다음 도구', 'Karpathy LLM Wiki 플러그인 · 클로드 데스크톱 앱']],
+    ['다음에 쓸 도구', ['## 다음 도구', '커뮤니티 플러그인 Karpathy LLM Wiki · 클로드 데스크톱 앱']],
     ['마지막으로 하나만.', ['## 위키를 키우는 법', '세 줄은 시작일 뿐', '기록의 질 ↑ · 맥락(왜, 무슨 생각) ↑ → 위키가 **풍성해짐**']],
   ],
 };
@@ -2683,17 +2684,18 @@ module.exports = {
   '4. 정리하다 지친다': '4. 整理到累垮',
   '메모 정리가 오래 못 가는 건 대부분 **관리하는 일** 때문이야.\n\n새 글이 들어올 때마다 어디에 넣을지 고르고, 관련 있는 글끼리 이어 주고, 오래된 내용을 고치는 일. 이걸 사람이 다 하려고 하면 금방 지쳐.': '整理笔记坚持不下去，大多是因为**维护的活儿**。\n\n每来一篇新内容，都要决定放在哪儿，把相关的内容连起来，再修改过时的内容。这些全靠人来做，很快就会累。',
   '4. 정리가 멈추는 이유 — **관리**(분류 · 연결 · 고치기)가 힘들어서': '4. 整理停下来的原因 — **维护**（分类 · 连接 · 修改）太累',
-  '5. 그 관리를 AI 한테 맡기면 된다는 걸 알았어.||사용자는 글을 넣고 읽기만 하고, 분류하고 잇고 요약하는 건 AI 가 하는 거야.': '5. 后来我发现，可以把这些维护交给 AI。||你只管放进内容、阅读，分类、连接、总结都由 AI 来做。',
+  '5. 그 관리를 AI 한테 맡기면 된다는 걸 알았어.||사용자는 재료를 고르고 방향을 정하고 질문하고, 분류하고 잇고 요약하는 건 AI 가 하는 거야.': '5. 后来我发现，可以把这些维护交给 AI。||你负责挑选材料、定方向、提问，分类、连接、总结都由 AI 来做。',
   '## 해결: LLM Wiki': '## 解决办法：LLM Wiki',
   '**LLM Wiki** — 관리는 AI, 사용자는 넣고 읽기': '**LLM Wiki** — 维护交给 AI，你只管放进去和读',
   '5. LLM Wiki 가 뭐냐면': '5. LLM Wiki 是什么',
-  'AI 가 관리해 주는 개인 위키를 **LLM Wiki** 라고 해. LLM 은 ChatGPT 나 클로드 같은 AI 를 가리키는 말이야. 2026년 4월에 AI 연구자 **안드레 카파시(Andrej Karpathy)**가 이 방법을 글로 소개하면서 널리 알려졌어.\n\n여기서 중요한 건 AI 가 얼마나 똑똑하냐가 아니라 **AI 가 읽을 거리가 있느냐**야. 사용자가 평소에 어떤 식으로 일하는지, 어떤 일을 왜 그렇게 정했는지, 지금 어떤 상황인지. 이런 **사용자의 일과 맥락에 대한 기록**이 있어야 AI 가 사용자에게 맞는 답을 줄 수 있어.\n\n똑같은 질문에도 AI 답이 뻔하게 느껴질 때가 있지? 대개 AI 가 사용자에 대해 읽을 기록이 없어서 그래.': '由 AI 来维护的个人维基，叫作 **LLM Wiki**。LLM 指的是 ChatGPT、Claude 这类 AI。2026 年 4 月，AI 研究者 **安德烈·卡帕西（Andrej Karpathy）**写文章介绍了这个方法，它也因此广为人知。\n\n这里关键的不是 AI 有多聪明，而是**有没有东西给 AI 读**。你平时怎么工作，某件事为什么那样决定，现在处在什么情况。有了这些**关于你的工作和背景的记录**，AI 才能给出适合你的回答。\n\n同样的问题，有时 AI 的回答让人觉得很空泛吧？多半是因为 AI 没有关于你的记录可读。',
+  'AI 가 관리해 주는 개인 위키를 **LLM Wiki** 라고 해. LLM 은 ChatGPT 나 클로드 같은 AI 를 가리키는 말이야. 2026년 4월에 AI 연구자 **안드레 카파시(Andrej Karpathy)**가 이 방법을 글로 소개하면서 널리 알려졌어.\n\n카파시 글의 핵심은 **정리한 결과가 쌓인다**는 거야. AI 가 질문에 답하고 끝나는 게 아니라, 정리한 내용을 위키에 노트로 남기고 새 글이 들어올 때마다 고쳐 나가. 사람이 하다 지치던 관리를 AI 가 맡는 거지.\n\n여기에 이 수업이 하나 덧붙이고 싶은 게 있어. 위키가 쓸모 있으려면 **AI 가 읽을 거리**가 있어야 해. 사용자가 평소에 어떤 식으로 일하는지, 어떤 일을 왜 그렇게 정했는지 같은 **사용자의 일과 맥락에 대한 기록**이 쌓여야 AI 가 사용자에게 맞는 답을 줄 수 있어. AI 답이 뻔하게 느껴지는 건 대개 읽을 기록이 없어서야.': '由 AI 来维护的个人维基，叫作 **LLM Wiki**。LLM 指的是 ChatGPT、Claude 这类 AI。2026 年 4 月，AI 研究者 **安德烈·卡帕西（Andrej Karpathy）**写文章介绍了这个方法，它也因此广为人知。\n\n卡帕西这篇文章的核心是：**整理的结果会积累下来**。AI 不是回答完问题就结束，而是把整理好的内容作为笔记留在维基里，每有新文章进来就接着修改。以前让人做到累、做到放弃的维护工作，交给 AI 来做。\n\n在这之上，这门课还想补充一点：维基要有用，就得**有东西给 AI 读**。你平时怎么工作、某件事为什么那样决定，这些**关于你的工作和背景的记录**积累下来，AI 才能给出适合你的回答。AI 的回答让人觉得空泛，多半是因为没有关于你的记录可读。',
   '사용자': '你',
   '글을 넣고, 읽는다': '放进内容，阅读',
   'AI': 'AI',
   '분류 · 연결 · 요약': '分类 · 连接 · 总结',
   '알았어': '知道了',
   '카파시(Andrej Karpathy)가 2026년 4월에 소개': '卡帕西（Andrej Karpathy）在 2026 年 4 月提出',
+  '**핵심** — 정리한 결과가 쌓인다 (관리는 AI)': '**核心** — 整理的结果会积累下来（维护交给 AI）',
   '**AI 가 읽을 거리** — 사용자의 일 · 맥락 기록': '**给 AI 读的东西** — 你的工作 · 背景记录',
   '여기서 말 하나를 정해 두자. AI 가 읽고 정리할 원래 글, 그러니까 사용자의 일과 맥락을 기록해 둔 글을 앞으로 **재료**라고 부를게.||재료는 B 코스에서 만들 **raw 폴더**에 모아 둘 거야. 그래서 앞으로 "재료"라고 하면 **raw 폴더 속 파일**을 말하는 거야.||직접 쓴 메모든 회의 기록이든 저장해 둔 기사든, AI 한테 넘겨줄 글이면 다 재료(raw 폴더 속 파일)가 될 수 있어.': '在这里先定一个说法。AI 要阅读和整理的原始文字，也就是记录了你的工作和背景的文字，以后我叫它**食材**。||食材会集中放在 B 课程里要建的 **raw 文件夹**里。所以以后说“食材”，指的就是 **raw 文件夹里的文件**。||不管是自己写的笔记、会议记录，还是收藏的文章，只要是要交给 AI 的文字，都可以成为食材（raw 文件夹里的文件）。',
   '## 말 정하기': '## 定个说法',
@@ -2872,9 +2874,9 @@ module.exports = {
   '여기가 **raw 폴더**야. 사용자가 AI 에게 줄 글은 전부 여기에 넣어. 이 파일들이 재료(raw 폴더 속 파일)야.||지금은 안내 파일 README.md 하나만 들어 있어.': '这里就是 **raw 文件夹**。你要给 AI 的文字全都放这里。这些文件就是食材（raw 文件夹里的文件）。||现在里面只有一个说明文件 README.md。',
   'wiki 폴더': 'wiki 文件夹',
   '여기가 **wiki 폴더**. AI 가 정리한 노트가 여기 쌓이고, AI 만 고쳐.||폴더 이름 왼쪽 화살표를 눌러 펼쳐 보면 지금은 index.md 랑 log.md 두 개만 있을 거야.': '这里是 **wiki 文件夹**。AI 整理好的笔记会堆在这里，而且只有 AI 修改。||点文件夹名左边的箭头展开看看，现在应该只有 index.md 和 log.md 两个。',
-  '**index.md** 는 wiki 에 어떤 노트가 있는지 한 줄씩 기록해 둔 **목차**야.||**log.md** 는 AI 가 언제 무슨 작업을 했는지 한 줄씩 남기는 **작업 기록**이야. 둘 다 AI 가 알아서 고쳐.': '**index.md** 是**目录**，一行一条记下 wiki 里有哪些笔记。||**log.md** 是**工作记录**，一行一条记下 AI 什么时候做了什么。这两个都由 AI 自己更新。',
+  '**index.md** 는 wiki 에 어떤 노트가 있는지 한 줄씩 기록해 둔 **목차**야.||**log.md** 는 AI 가 언제 무슨 작업을 했는지 한 줄씩 남기는 **작업 기록**이야. index.md 는 AI 가 알아서 고치고, log.md 는 끝에 한 줄씩 덧붙이기만 해.': '**index.md** 是**目录**，一行一条记下 wiki 里有哪些笔记。||**log.md** 是**工作记录**，一行一条记下 AI 什么时候做了什么。index.md 由 AI 自己更新，log.md 只在末尾一行一行往下加。',
   '**index.md** — 목차': '**index.md** — 目录',
-  '**log.md** — 작업 기록 (둘 다 AI 가 갱신)': '**log.md** — 工作记录（两个都由 AI 更新）',
+  '**log.md** — 작업 기록 (AI 가 덧붙이기만)': '**log.md** — 工作记录（AI 只往下加）',
   'AGENTS.md': 'AGENTS.md',
   '그리고 이게 **AGENTS.md**, 규칙 파일이야.||파일 탐색기에서 AGENTS.md 를 클릭해서 열어 봐. AI 가 할 일이 다 기록돼 있어.': '还有这个就是 **AGENTS.md**，规则文件。||在文件列表里点 AGENTS.md 打开看看。AI 要做的事全都写在里面。',
   '왼쪽 파일 탐색기의 연습 폴더 안에서 AGENTS.md 를 클릭해 봐.': '在左边文件列表的练习文件夹里点一下 AGENTS.md。',
@@ -2994,25 +2996,25 @@ module.exports = {
   '저장한 답은 wiki 폴더 안 답변 폴더(answers)에 들어가.||좋은 답을 이렇게 위키에 다시 넣어 두면, 다음에 물어볼 때 AI 가 그 답까지 같이 읽어. 쓸수록 위키가 좋아지는 이유야.||실제로 할 땐 AI 한테 "이 답 위키에 저장해 줘"라고 말하면 돼.': '保存的回答会放进 wiki 文件夹里的回答文件夹（answers）。||像这样把好回答放回维基，下次提问时 AI 会连这些回答一起读。这就是维基越用越好的原因。||实际用的时候，跟 AI 说“把这个回答存进维基”就行。',
   '좋은 답 → **답변 폴더(answers)** 에 저장 → 다음 답이 좋아짐': '好回答 → 存进**回答文件夹（answers）** → 下次回答更好',
   '잘 물어보는 요령': '提问的小窍门',
-  '1. **어디를 보라고 말해 줘.** 예: "raw 폴더에 있는 지난주 기록을 읽고"\n2. **답의 모양을 정해 줘.** 예: "표로 정리해 줘", "체크리스트로 만들어 줘"\n3. **"기록에 없으면 없다고 말해 줘"를 붙여.** 이 한 줄이 있으면 AI 가 없는 내용을 지어내는 걸 막을 수 있어.': '1. **告诉它看哪里**。例：“读 raw 文件夹里上周的记录”\n2. **定好回答的样子**。例：“整理成表格”“做成清单”\n3. **加上“记录里没有就说没有”**。有这一句，就能防止 AI 编造不存在的内容。',
+  '1. **어디를 보라고 말해 줘.** 예: "raw 폴더에 있는 지난주 기록을 읽고"\n2. **답의 모양을 정해 줘.** 예: "표로 정리해 줘", "체크리스트로 만들어 줘"\n3. **"기록에 없으면 없다고 말해 줘"를 붙여.** 이 한 줄이 있으면 AI 가 없는 내용을 지어내는 걸 크게 줄일 수 있어.': '1. **告诉它看哪里**。例：“读 raw 文件夹里上周的记录”\n2. **定好回答的样子**。例：“整理成表格”“做成清单”\n3. **加上“记录里没有就说没有”**。有这一句，就能大大减少 AI 编造不存在的内容。',
   '## 잘 물어보는 요령': '## 提问的小窍门',
   '1) 어디를 볼지 말하기': '1) 说清楚看哪里',
   '2) 답 모양 정하기': '2) 定好回答的样子',
   '3) "기록에 없으면 없다고"': '3) “记录里没有就说没有”',
   '위키 청소 — lint': '维基清理 — lint',
-  '이번 시간엔 재료(raw 폴더 속 파일)를 하나 더 요리(ingest)한 다음, 노트가 쌓이면 생기는 문제를 AI 가 찾아서 고치는 작업(lint)을 볼 거야.': '这节课再烹饪（ingest）一份食材（raw 文件夹里的文件），然后看看笔记多了以后出现的问题，AI 是怎么找出来并修好的（lint）。',
+  '이번 시간엔 재료(raw 폴더 속 파일)를 하나 더 요리(ingest)한 다음, 노트가 쌓이면 생기는 문제를 AI 가 찾아 알려 주고, 사용자가 좋다고 하면 고치는 작업(lint)을 볼 거야.': '这节课再烹饪（ingest）一份食材（raw 文件夹里的文件），然后看看笔记多了以后出现的问题，AI 是怎么找出来告诉你、等你同意后再修好的（lint）。',
   '재료(raw 폴더 속 파일)를 하나 더 넣고 요리(ingest)해 보자. 이번 건 "AI 한테 시키는 법"에 대한 글이야.||이번에도 확인 창이 두 번 뜰 거야. 재료(raw 폴더 속 파일) 넣기 한 번, 요리(ingest) 한 번. 둘 다 "만들기"를 눌러 줘.': '再放一份食材（raw 文件夹里的文件）进去烹饪（ingest）吧。这次是一篇讲“怎么让 AI 来做”的文章。||这次确认窗口也会弹两次。放食材（raw 文件夹里的文件）一次，烹饪（ingest）一次。两次都点“创建”。',
   '재료(raw 폴더 속 파일)가 쌓이면 꼭 생기는 문제가 세 가지 있어.||1. 글마다 말이 달라. 한 글은 "하루 세 줄", 다른 글은 "하루 한 줄" 하는 식으로. 새 재료(raw 폴더 속 파일)와 안 맞게 낡아 버린 내용도 생겨.||2. 다른 노트 어디에서도 링크되지 않은 노트가 생겨. 이런 노트를 **고아 노트**라고 해.||3. 여러 노트에서 말은 나오는데, 정작 그 개념을 설명하는 노트는 없어.': '食材（raw 文件夹里的文件）多了，一定会出现三种问题。||1. 每篇说法不一样。比如一篇说“每天三行”，另一篇说“每天一行”。也会有跟新食材（raw 文件夹里的文件）对不上、已经过时的内容。||2. 出现没有被任何其他笔记链接的笔记。这种笔记叫**孤立笔记**。||3. 好几篇笔记都提到某个词，却没有一篇专门解释这个概念的笔记。',
   '## 쌓이면 생기는 문제': '## 积累后会出现的问题',
   '1. 어긋난 말 · 낡은 내용': '1. 说法冲突 · 内容过时',
   '2. **고아 노트** — 아무도 링크 안 함': '2. **孤立笔记** — 没人链接它',
   '3. 빠진 개념 노트': '3. 缺少的概念笔记',
-  '이런 걸 찾아서 고치는 작업을 **lint** 라고 해. 원래는 프로그램 코드에서 실수를 찾아 주는 도구 이름이야.||앞으로 이 작업을 **위키 청소(lint)**라고 부를게.||이걸로 AI 가 하는 일 세 가지가 다 나왔어. 1. 요리(ingest) 2. 물어보기(query) 3. 위키 청소(lint).': '找出并修好这些问题的工作叫 **lint**。它原本是一种帮你找出程序代码错误的工具的名字。||以后我把这个工作叫作**维基清理（lint）**。||这样 AI 要做的三件事就都出场了：1. 烹饪（ingest） 2. 提问（query） 3. 维基清理（lint）。',
+  '이런 걸 찾아서 알려 주는 작업을 **lint** 라고 해. 원래는 프로그램 코드에서 실수를 찾아 주는 도구 이름이야.||AI 는 찾은 걸 먼저 보여 주고, 사용자가 "고쳐 줘" 하면 그때 고쳐. 무엇을 고칠지는 사용자가 정하는 거야.||앞으로 이 작업을 **위키 청소(lint)**라고 부를게.||이걸로 AI 가 하는 일 세 가지가 다 나왔어. 1. 요리(ingest) 2. 물어보기(query) 3. 위키 청소(lint).': '找出这些问题并告诉你的工作叫 **lint**。它原本是一种帮你找出程序代码错误的工具的名字。||AI 会先把找到的问题给你看，等你说“帮我修好”才去修。修什么由你决定。||以后我把这个工作叫作**维基清理（lint）**。||这样 AI 要做的三件事就都出场了：1. 烹饪（ingest） 2. 提问（query） 3. 维基清理（lint）。',
   'ingest · 요리': 'ingest · 烹饪',
   'query · 물어보기': 'query · 提问',
   'lint · 위키 청소': 'lint · 维基清理',
   '## 위키 청소(lint)': '## 维基清理（lint）',
-  '위 문제를 찾아 고치기': '找出并修好上面的问题',
+  '위 문제를 찾아 알림 → 사용자가 좋다고 하면 고침': '找出上面的问题并告知 → 你同意后再修',
   '**AI 의 일 세 가지** — ingest · query · lint': '**AI 的三件事** — ingest · query · lint',
   '지금 위키를 청소해 볼게. 결과가 뜨면 읽어 보고 "고쳐 줘"를 눌러 줘.': '现在来清理一下维基。结果出来后读一读，然后点“帮我修好”。',
   '청소는 매일 할 필요 없어. 노트가 꽤 쌓였다 싶을 때 한 번씩 하면 돼.||청소할 때 AI 가 "이런 재료(raw 폴더 속 파일)를 더 넣어 보면 좋겠다", "이런 걸 물어보면 좋겠다" 하고 추천해 주기도 해.': '清理不用天天做。觉得笔记攒得差不多了，偶尔做一次就行。||清理时，AI 有时还会推荐：“再放点这类食材（raw 文件夹里的文件）会更好”“可以问问这类问题”。',
@@ -3027,13 +3029,13 @@ module.exports = {
   '마지막으로 배울 건 AI 가 일하는 방식을 바꾸는 방법이야.||방법은 간단해. 규칙 파일 AGENTS.md 에 원하는 규칙을 한 줄 기록하면 돼.': '最后要学的是怎么改变 AI 的工作方式。||方法很简单。在规则文件 AGENTS.md 里写上一行你想要的规则就行。',
   '## 규칙 바꾸기': '## 改规则',
   'AI 일하는 방식 바꾸기 → **AGENTS.md 에 규칙 한 줄**': '改变 AI 工作方式 → **在 AGENTS.md 里加一行规则**',
-  '이런 상황이라고 해 보자. 개념 폴더(concepts)의 노트를 읽어 보니 한 줄 요약만으로는 감이 잘 안 와. 그래서 개념 노트를 정리하는 형식을 바꾸고 싶어.||그럴 땐 노트를 하나하나 고쳐 달라고 하지 말고, AGENTS.md 에 이 규칙을 더하면 돼. "개념 노트마다 **예시** 칸을 두고, 일상에서 볼 수 있는 예시를 하나 적는다."||확인 창이 두 번 뜰 거야. 규칙 더하기 한 번, 다시 요리(ingest) 한 번. 둘 다 "만들기"를 눌러 줘.': '假设是这种情况：读了概念文件夹（concepts）里的笔记，光看一句话概括还是不太明白。所以你想改一下概念笔记的整理格式。||这时别让 AI 一篇篇去改笔记，在 AGENTS.md 里加上这条规则就行：“每篇概念笔记都设一个**例子**栏，写一个日常生活中能见到的例子。”||确认窗口会弹两次。加规则一次，重新烹饪（ingest）一次。两次都点“创建”。',
+  '이런 상황이라고 해 보자. 개념 폴더(concepts)의 노트를 읽어 보니 한 줄 요약만으로는 감이 잘 안 와. 그래서 개념 노트를 정리하는 형식을 바꾸고 싶어.||그럴 땐 노트를 하나하나 고쳐 달라고 하지 말고, AGENTS.md 에 이 규칙을 더하면 돼. "개념 노트마다 **예시** 칸을 두고, 일상에서 볼 수 있는 예시를 하나 적는다."||그다음 AI 에게 "바뀐 규칙대로 기존 개념 노트를 다시 정리해 줘"라고 부탁해. 요리(ingest)는 새 재료를 넣을 때 하는 일이라, 이미 있는 노트를 새 규칙에 맞추는 건 이렇게 따로 부탁해야 해.||확인 창이 두 번 뜰 거야. 규칙 더하기 한 번, 기존 노트 다시 정리 한 번. 둘 다 "만들기"를 눌러 줘.': '假设是这种情况：读了概念文件夹（concepts）里的笔记，光看一句话概括还是不太明白。所以你想改一下概念笔记的整理格式。||这时别让 AI 一篇篇去改笔记，在 AGENTS.md 里加上这条规则就行：“每篇概念笔记都设一个**例子**栏，写一个日常生活中能见到的例子。”||然后跟 AI 说：“按改过的规则，把已有的概念笔记重新整理一遍。”烹饪（ingest）是放进新食材时做的事，让已有笔记符合新规则，得像这样单独提出来。||确认窗口会弹两次。加规则一次，重新整理已有笔记一次。两次都点“创建”。',
   '예: 개념 노트에 **예시** 칸을 두는 규칙': '例：让概念笔记设一个**例子**栏的规则',
-  'AGENTS.md 에 한 줄 더했을 뿐인데 개념 노트가 전부 바뀌었지? 개념 폴더(concepts)의 노트를 아무거나 열어서 맨 아래 **예시** 칸을 봐.||노트를 하나하나 고칠 필요 없이, 규칙만 바꾸고 다시 요리(ingest)하면 돼.||AI 가 원하는 대로 안 해 줄 때도 매번 말로 부탁하기보다 규칙 파일에 기록해 두는 게 좋아. 규칙 파일은 쓰면서 조금씩 다듬어 가는 거야.': '只在 AGENTS.md 里加了一行，概念笔记就全变了吧？随便打开概念文件夹（concepts）里的一篇笔记，看看最下面的**例子**栏。||不用一篇篇改笔记，只要改规则、重新烹饪（ingest）就行。||AI 没按你想的做时，与其每次用嘴说，不如记在规则文件里。规则文件是边用边慢慢打磨的。',
+  'AGENTS.md 에 한 줄 더했을 뿐인데 개념 노트가 전부 바뀌었지? 개념 폴더(concepts)의 노트를 아무거나 열어서 맨 아래 **예시** 칸을 봐.||노트를 하나하나 고칠 필요 없이, 규칙을 바꾸고 "기존 노트도 새 규칙대로 다시 정리해 줘" 한마디면 돼. 앞으로 요리(ingest)해서 생기는 새 노트에는 처음부터 이 규칙이 적용돼.||AI 가 원하는 대로 안 해 줄 때도 매번 말로 부탁하기보다 규칙 파일에 기록해 두는 게 좋아. 규칙 파일은 쓰면서 조금씩 다듬어 가는 거야.': '只在 AGENTS.md 里加了一行，概念笔记就全变了吧？随便打开概念文件夹（concepts）里的一篇笔记，看看最下面的**例子**栏。||不用一篇篇改笔记，改好规则，再说一句“已有笔记也按新规则重新整理一下”就行。以后烹饪（ingest）出来的新笔记，从一开始就会按这条规则写。||AI 没按你想的做时，与其每次用嘴说，不如记在规则文件里。规则文件是边用边慢慢打磨的。',
   '규칙 한 줄 추가': '加一行规则',
-  '다시 요리': '重新烹饪',
+  '기존 노트 다시 정리': '重新整理已有笔记',
   '노트가 전부 바뀜': '笔记全部更新',
-  '규칙 바꾸고 다시 요리 → 노트 전부 반영': '改规则再烹饪 → 所有笔记都更新',
+  '규칙 바꾸고 "다시 정리해 줘" → 기존 노트도 반영': '改规则，再请 AI 重新整理 → 已有笔记也更新',
   '매번 말로 부탁 ✕ → 규칙 파일에 기록': '每次口头拜托 ✕ → 记进规则文件',
   'AI 가 노트 쓰는 방식을 바꾸고 싶으면?': '想改变 AI 写笔记的方式，怎么做？',
   'AGENTS.md 에 규칙을 적는다': '在 AGENTS.md 里写规则',
@@ -3065,10 +3067,10 @@ module.exports = {
   '3. 처음엔 재료를 하나씩': '3. 一开始一次一份食材',
   '4. 한 달에 한 번 꺼내 쓰기': '4. 每月拿出来用一次',
   '다음에 쓸 도구': '接下来用的工具',
-  '이 연습 폴더를 그대로 계속 써도 되고, 더 본격적인 도구로 옮겨 가도 돼.\n\n1. **Karpathy LLM Wiki 플러그인**: 옵시디언 설정의 커뮤니티 플러그인에서 설치할 수 있어. 위키 폴더를 이 연습 폴더의 `wiki` 로 지정하면 지금까지 만든 노트에 이어서 쓸 수 있어.\n2. **클로드 데스크톱 앱**: 볼트 폴더를 연결해 두면 "ingest 해 줘" 한마디로 요리(ingest)할 수 있어.\n\n나는 화면 아래에 계속 있을게. 가끔 "오늘 세 줄 기록했어?" 하고 물어볼 거야.': '这个练习文件夹可以一直接着用，也可以换到更正式的工具。\n\n1. **Karpathy LLM Wiki 插件**：可以在 Obsidian 设置的第三方插件里安装。把维基文件夹指定为这个练习文件夹的 `wiki`，就能接着目前做好的笔记继续写。\n2. **Claude 桌面应用**：连上仓库文件夹后，一句“ingest 一下”就能烹饪（ingest）。\n\n我会一直待在屏幕下方。偶尔会问你：“今天的三行记了吗？”',
+  '이 연습 폴더를 그대로 계속 써도 되고, 더 본격적인 도구로 옮겨 가도 돼.\n\n1. **Karpathy LLM Wiki 플러그인**: 카파시의 LLM Wiki 아이디어를 구현한 커뮤니티 플러그인이야. 이름에 카파시가 들어가지만 카파시가 직접 만든 건 아니야. 옵시디언 설정의 커뮤니티 플러그인에서 설치할 수 있어. 위키 폴더를 이 연습 폴더의 `wiki` 로 지정하면 지금까지 만든 노트에 이어서 쓸 수 있어.\n2. **클로드 데스크톱 앱**: 볼트 폴더를 연결해 두면 "ingest 해 줘" 한마디로 요리(ingest)할 수 있어.\n\n나는 화면 아래에 계속 있을게. 가끔 "오늘 세 줄 기록했어?" 하고 물어볼 거야.': '这个练习文件夹可以一直接着用，也可以换到更正式的工具。\n\n1. **Karpathy LLM Wiki 插件**：把卡帕西的 LLM Wiki 想法做出来的第三方插件。名字里有卡帕西，但不是卡帕西本人做的。可以在 Obsidian 设置的第三方插件里安装。把维基文件夹指定为这个练习文件夹的 `wiki`，就能接着目前做好的笔记继续写。\n2. **Claude 桌面应用**：连上仓库文件夹后，一句“ingest 一下”就能烹饪（ingest）。\n\n我会一直待在屏幕下方。偶尔会问你：“今天的三行记了吗？”',
   '고마워': '谢谢',
   '## 다음 도구': '## 接下来的工具',
-  'Karpathy LLM Wiki 플러그인 · 클로드 데스크톱 앱': 'Karpathy LLM Wiki 插件 · Claude 桌面应用',
+  '커뮤니티 플러그인 Karpathy LLM Wiki · 클로드 데스크톱 앱': 'Karpathy LLM Wiki 第三方插件 · Claude 桌面应用',
   '마지막으로 하나만. 지금까지는 "매일 세 줄"이라고 했지만, 세 줄은 습관을 만드는 시작일 뿐이야.||매일 기록하는 내용의 질이 높을수록, 그리고 "왜 그렇게 했는지", "그때 무슨 생각이었는지" 같은 맥락이 많이 기록될수록 AI 가 만들어 주는 위키도 훨씬 풍성해져.||세 줄로 시작해서, 익숙해지면 조금씩 더 자세히 기록해 봐. 네 위키는 네가 남긴 기록만큼 자라.': '最后再说一句。到现在一直说“每天三行”，但三行只是养成习惯的开始。||每天记录的质量越高，“为什么那么做”“当时在想什么”这类背景记得越多，AI 帮你做出的维基也会丰富得多。||从三行开始，习惯了就慢慢记得更详细些。你的维基，会随着你留下的记录一起长大。',
   '## 위키를 키우는 법': '## 让维基长大的方法',
   '세 줄은 시작일 뿐': '三行只是开始',
@@ -3443,7 +3445,7 @@ __defs["core/replay"] = function (module, exports, require) {
 //  replay: 'ingest' stage  n편째까지의 결과를 쓴다
 //  replay: 'query'         질문 3개 중 하나 → 출처 달린 답 → 저장
 //  replay: 'lint'          점검 결과 → 고치기
-//  replay: 'schema'        규칙 한 줄 덧붙이기 → 다시 요리 → 달라진 쪽
+//  replay: 'schema'        규칙 한 줄 덧붙이기 → 기존 노트 다시 정리 → 달라진 쪽
 'use strict';
 const { samples } = require('./samples');
 
@@ -3981,7 +3983,7 @@ const SCHEMA = {
     put(C_LLMW, N.llmwFix('On the weekend, you drop this week\'s memos into raw and just say "ingest this". On Monday, you ask the tidy wiki "What did we decide last week?"')),
     put(C_GRAPH, N.graph('You open the Graph view and see lots of lines crowding into the "Daily log" dot. That means it\'s the central concept the wiki links to most often.')),
     put(C_INGEST, N.ingest('You drop one set of meeting notes into raw and run ingest. One summary note appears, and concept notes like "Schedule" and "Design review" get new content too.')),
-    append(LOG, `- rules changed (Example section in concept notes) → re-ingest · "## Example" added to 8 concept notes
+    append(LOG, `- rules changed (Example section in concept notes) → re-tidied existing notes · "## Example" added to 8 concept notes
 `),
   ],
 };
@@ -4390,7 +4392,7 @@ const SCHEMA = {
     put(C_LLMW, N.llmwFix('주말에 이번 주 메모를 raw 에 넣고 "ingest 해 줘" 한마디만 한다. 월요일엔 정리된 위키에 "지난주에 뭘 결정했지?" 하고 물어본다.')),
     put(C_GRAPH, N.graph('그래프 뷰를 열어 보니 "매일 기록" 점에 선이 잔뜩 몰려 있다. 위키에서 가장 자주 이어지는 중심 개념이라는 뜻이다.')),
     put(C_INGEST, N.ingest('회의록 하나를 raw 에 넣고 ingest 를 시키면, 요약 노트 하나가 생기고 "일정", "디자인 검토" 같은 개념 노트에도 내용이 더해진다.')),
-    append(LOG, `- 규칙 바뀜 (개념 노트에 예시 칸) → 재 ingest · 개념 노트 8개에 "## 예시" 추가
+    append(LOG, `- 규칙 바뀜 (개념 노트에 예시 칸) → 기존 노트 다시 정리 · 개념 노트 8개에 "## 예시" 추가
 `),
   ],
 };
@@ -4786,7 +4788,7 @@ const SCHEMA = {
     put(C_LLMW, N.llmwFix('周末把这一周的备忘放进 raw，只说一句“帮我 ingest”。到了周一，直接问整理好的维基：“上周我们定了什么？”')),
     put(C_GRAPH, N.graph('打开关系图谱，看到“每日记录”这个点上聚了一大堆线。说明它是维基里被连接得最多的核心概念。')),
     put(C_INGEST, N.ingest('把一份会议记录放进 raw，让 AI 做 ingest，就会多出一篇摘要笔记，“日程”“设计评审”这类概念笔记里也会补上内容。')),
-    append(LOG, `- 规则变更（概念笔记加例子栏）→ 重新 ingest · 8 篇概念笔记加上“## 例子”
+    append(LOG, `- 规则变更（概念笔记加例子栏）→ 重新整理已有笔记 · 8 篇概念笔记加上“## 例子”
 `),
   ],
 };
@@ -4797,7 +4799,7 @@ module.exports = { RAW, STAGES: { 1: STAGE1, 2: STAGE2, 3: STAGE3 }, QUERY, LINT
 
 __defs["core/templates"] = function (module, exports, require) {
 // 연습 폴더에 만드는 파일의 원문. Karpathy LLM Wiki 의 3층(raw · wiki · 스키마) · 3동작(ingest · query · lint) · 2파일(index · log)을
-// 쉬운 말로 적은 짧은 판이다. 폴더 이름(raw/ · wiki/)과 wiki/index.md 자리는 Karpathy LLM Wiki 플러그인(karpathywiki)이 쓰는 것과 같아서
+// 쉬운 말로 적은 짧은 판이다. 폴더 이름(raw/ · wiki/)과 wiki/index.md 자리는 커뮤니티 플러그인 Karpathy LLM Wiki(karpathywiki, 제3자 구현)가 쓰는 것과 같아서
 // 졸업 뒤 그 플러그인으로 넘어가도 그대로 쓸 수 있다 (그쪽은 wiki/ 아래 sources · entities · concepts 를 더 만든다).
 'use strict';
 
@@ -4822,7 +4824,11 @@ const AGENTS = {
 
 - **ingest (요리)** — \`raw/\`에 새로 들어온 재료를 읽고, \`wiki/sources/\`에 요약 노트 하나, \`wiki/concepts/\`에 관련 개념 노트를 쓰거나 고친다. 노트끼리 \`[[링크]]\`로 잇는다. 끝나면 \`wiki/index.md\`와 \`wiki/log.md\`를 갱신한다.
 - **query (물어보기)** — 먼저 \`wiki/index.md\`를 보고, 관련 노트를 읽고, 출처(노트 이름)를 달아 답한다. 위키에 없으면 "없다"고 말한다. 사람이 원하면 좋은 답을 \`wiki/answers/\`에 노트로 저장한다.
-- **lint (위키 청소)** — 서로 어긋나는 내용, 새 재료와 맞지 않게 낡은 내용, 어디서도 링크되지 않은 노트, 있어야 하는데 없는 개념 노트를 찾아 알려 준다.
+- **lint (위키 청소)** — 서로 어긋나는 내용, 새 재료와 맞지 않게 낡은 내용, 어디서도 링크되지 않은 노트, 있어야 하는데 없는 개념 노트를 찾아 알려 준다. 사람이 고쳐 달라고 하면 그때 고친다.
+
+## 규칙이 바뀌면
+
+- 이 파일의 규칙이 바뀌어도 이미 있는 노트는 저절로 바뀌지 않는다. 사람이 "기존 노트를 새 규칙대로 다시 정리해 줘"라고 하면, 기존 노트를 새 규칙에 맞게 고치고 \`wiki/log.md\`에 한 줄 남긴다.
 
 ## 노트를 쓸 때
 
@@ -4853,7 +4859,11 @@ This folder is a "my wiki" practice space. Before starting any work, the AI read
 
 - **ingest (cooking)** — read ingredients newly added to \`raw/\`, then write one summary note in \`wiki/sources/\` and write or update related concept notes in \`wiki/concepts/\`. Link notes to each other with \`[[links]]\`. When done, update \`wiki/index.md\` and \`wiki/log.md\`.
 - **query (asking)** — look at \`wiki/index.md\` first, read the related notes, and answer with sources (note names). If the wiki doesn't have it, say so. If the person wants, save a good answer as a note in \`wiki/answers/\`.
-- **lint (wiki cleanup)** — find and report contradictions, content gone stale against newer ingredients, notes nothing links to, and concept notes that should exist but don't.
+- **lint (wiki cleanup)** — find and report contradictions, content gone stale against newer ingredients, notes nothing links to, and concept notes that should exist but don't. Fix them only when the person asks.
+
+## When the rules change
+
+- Changing the rules in this file doesn't change existing notes by itself. When the person says "Re-tidy the existing notes to follow the new rules," update the existing notes to match and add a line to \`wiki/log.md\`.
 
 ## When writing a note
 
@@ -4886,7 +4896,11 @@ AGENTS.zh = `# 规则文件（AGENTS.md）
 
 - **ingest（烹饪）** — 读 \`raw/\` 里新放进来的食材，在 \`wiki/sources/\` 写一篇摘要笔记，在 \`wiki/concepts/\` 写或更新相关的概念笔记。笔记之间用 \`[[链接]]\` 连起来。做完后更新 \`wiki/index.md\` 和 \`wiki/log.md\`。
 - **query（提问）** — 先看 \`wiki/index.md\`，再读相关笔记，附上出处（笔记名）回答。维基里没有就说"没有"。用户需要的话，把好的回答作为笔记保存到 \`wiki/answers/\`。
-- **lint（维基清理）** — 找出互相矛盾的内容、和新食材对不上的过时内容、没有任何地方链接到的笔记、应该有却没有的概念笔记，并告诉用户。
+- **lint（维基清理）** — 找出互相矛盾的内容、和新食材对不上的过时内容、没有任何地方链接到的笔记、应该有却没有的概念笔记，并告诉用户。用户要求修改时再修。
+
+## 规则变了以后
+
+- 这个文件里的规则改了，已有的笔记不会自己跟着变。用户说“按新规则把已有笔记重新整理一下”时，把已有笔记改成符合新规则，并在 \`wiki/log.md\` 里记一行。
 
 ## 写笔记时
 
@@ -6816,7 +6830,7 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'replay.fix': '고쳐 줘',
       'replay.lintLater': '나중에',
       'replay.fixed': '다 고쳤어. 어긋난 내용은 맞추고, 고아 노트는 잇고, 빠진 개념 노트는 새로 썼어.',
-      'replay.ruleAdded': 'AGENTS.md 에 규칙 한 줄을 더했어. 이 규칙대로 다시 요리(ingest)해 볼게.',
+      'replay.ruleAdded': 'AGENTS.md 에 규칙 한 줄을 더했어. 이제 AI 에게 "기존 개념 노트를 새 규칙대로 다시 정리해 줘"라고 부탁해 볼게.',
       'replay.schemaTitle': '규칙이 바뀌어서 달라진 노트',
       'replay.schemaBody': '개념 폴더(concepts)의 노트마다 "예시" 칸이 생겼어. 아래 노트를 눌러 확인해 봐.',
       'replay.ok': '확인',
@@ -6978,7 +6992,7 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'replay.fix': 'Fix it',
       'replay.lintLater': 'Later',
       'replay.fixed': 'All fixed. I lined up the conflicting bits, linked the orphan notes, and wrote the missing concept notes.',
-      'replay.ruleAdded': 'I added one rule to AGENTS.md. Let me cook (ingest) again with this rule.',
+      'replay.ruleAdded': 'I added one rule to AGENTS.md. Now let\'s ask the AI: "Re-tidy the existing concept notes to follow the new rule."',
       'replay.schemaTitle': 'Notes changed by the new rule',
       'replay.schemaBody': 'Every note in the concepts folder (concepts) now has an "Example" section. Click a note below to check.',
       'replay.ok': 'OK',
@@ -7140,7 +7154,7 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'replay.fix': '帮我修好',
       'replay.lintLater': '稍后',
       'replay.fixed': '都修好了。互相矛盾的内容统一了，孤立笔记连上了，缺的概念笔记也新写好了。',
-      'replay.ruleAdded': '在 AGENTS.md 里加了一条规则。我按这条规则再烹饪（ingest）一次。',
+      'replay.ruleAdded': '在 AGENTS.md 里加了一条规则。现在请 AI“按新规则把已有的概念笔记重新整理一遍”。',
       'replay.schemaTitle': '规则变了，这些笔记也跟着变了',
       'replay.schemaBody': '概念文件夹（concepts）里的每篇笔记都多了“例子”一栏。点下面的笔记看看吧。',
       'replay.ok': '好的',
@@ -7362,7 +7376,7 @@ module.exports.run = function run(window, document, pet) {
       'replay.fix': '고쳐 줘',
       'replay.lintLater': '나중에',
       'replay.fixed': '다 고쳤어. 어긋난 내용은 맞추고, 고아 노트는 잇고, 빠진 개념 노트는 새로 썼어.',
-      'replay.ruleAdded': 'AGENTS.md 에 규칙 한 줄을 더했어. 이 규칙대로 다시 요리(ingest)해 볼게.',
+      'replay.ruleAdded': 'AGENTS.md 에 규칙 한 줄을 더했어. 이제 AI 에게 "기존 개념 노트를 새 규칙대로 다시 정리해 줘"라고 부탁해 볼게.',
       'replay.schemaTitle': '규칙이 바뀌어서 달라진 노트',
       'replay.schemaBody': '개념 폴더(concepts)의 노트마다 "예시" 칸이 생겼어. 아래 노트를 눌러 확인해 봐.',
       'replay.ok': '확인',
@@ -7524,7 +7538,7 @@ module.exports.run = function run(window, document, pet) {
       'replay.fix': 'Fix it',
       'replay.lintLater': 'Later',
       'replay.fixed': 'All fixed. I lined up the conflicting bits, linked the orphan notes, and wrote the missing concept notes.',
-      'replay.ruleAdded': 'I added one rule to AGENTS.md. Let me cook (ingest) again with this rule.',
+      'replay.ruleAdded': 'I added one rule to AGENTS.md. Now let\'s ask the AI: "Re-tidy the existing concept notes to follow the new rule."',
       'replay.schemaTitle': 'Notes changed by the new rule',
       'replay.schemaBody': 'Every note in the concepts folder (concepts) now has an "Example" section. Click a note below to check.',
       'replay.ok': 'OK',
@@ -7686,7 +7700,7 @@ module.exports.run = function run(window, document, pet) {
       'replay.fix': '帮我修好',
       'replay.lintLater': '稍后',
       'replay.fixed': '都修好了。互相矛盾的内容统一了，孤立笔记连上了，缺的概念笔记也新写好了。',
-      'replay.ruleAdded': '在 AGENTS.md 里加了一条规则。我按这条规则再烹饪（ingest）一次。',
+      'replay.ruleAdded': '在 AGENTS.md 里加了一条规则。现在请 AI“按新规则把已有的概念笔记重新整理一遍”。',
       'replay.schemaTitle': '规则变了，这些笔记也跟着变了',
       'replay.schemaBody': '概念文件夹（concepts）里的每篇笔记都多了“例子”一栏。点下面的笔记看看吧。',
       'replay.ok': '好的',

@@ -4,7 +4,7 @@
 //  replay: 'ingest' stage  n편째까지의 결과를 쓴다
 //  replay: 'query'         질문 3개 중 하나 → 출처 달린 답 → 저장
 //  replay: 'lint'          점검 결과 → 고치기
-//  replay: 'schema'        규칙 한 줄 덧붙이기 → 다시 요리 → 달라진 쪽
+//  replay: 'schema'        규칙 한 줄 덧붙이기 → 기존 노트 다시 정리 → 달라진 쪽
 'use strict';
 const { samples } = require('./samples');
 

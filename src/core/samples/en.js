@@ -384,7 +384,7 @@ const SCHEMA = {
     put(C_LLMW, N.llmwFix('On the weekend, you drop this week\'s memos into raw and just say "ingest this". On Monday, you ask the tidy wiki "What did we decide last week?"')),
     put(C_GRAPH, N.graph('You open the Graph view and see lots of lines crowding into the "Daily log" dot. That means it\'s the central concept the wiki links to most often.')),
     put(C_INGEST, N.ingest('You drop one set of meeting notes into raw and run ingest. One summary note appears, and concept notes like "Schedule" and "Design review" get new content too.')),
-    append(LOG, `- rules changed (Example section in concept notes) → re-ingest · "## Example" added to 8 concept notes
+    append(LOG, `- rules changed (Example section in concept notes) → re-tidied existing notes · "## Example" added to 8 concept notes
 `),
   ],
 };
