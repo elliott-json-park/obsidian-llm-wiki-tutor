@@ -32,6 +32,10 @@ const PET_BODY = `
       <div class="card-buttons"></div>
       <span class="hint"></span>
     </div>
+    <div id="task" class="task" role="status" hidden>
+      <span class="task-label"></span><span class="task-text"></span><span class="task-count"></span>
+      <div class="task-buttons"><button class="task-again" type="button"></button><button class="task-hint" type="button"></button><button class="task-help" type="button"></button></div>
+    </div>
     <div id="point" class="point" hidden></div>
     <button id="replay" class="replay" type="button" hidden></button>
     <canvas id="pet"></canvas>

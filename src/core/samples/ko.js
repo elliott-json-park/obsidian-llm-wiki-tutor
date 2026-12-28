@@ -276,6 +276,25 @@ wiki 에 어떤 노트가 있는지 한 줄씩. AI가 ingest 때마다 갱신하
 `),
 ];
 
+const INDEX3 = `# 목차 (index.md)
+
+wiki 에 어떤 노트가 있는지 한 줄씩. AI가 ingest 때마다 갱신하고, 질문을 받으면 제일 먼저 본다.
+
+## 요약 (sources)
+- [[01-개인 위키가 뭔가]] — 머리 밖에 기록해 두고 꺼내 쓰는 두 번째 머리
+- [[02-왜 다들 실패하나]] — 모으기=알기 착각, 거창한 체계, 사람이 하는 유지보수
+- [[03-AI한테 시키는 법]] — raw/wiki 로 나누고 ingest · query · lint
+
+## 개념 (concepts)
+- [[개인 위키]] — 기록하기 + 잇기. 목적은 꺼내 쓰기
+- [[꺼내 쓰기]] — 저장만 하고 못 찾으면 없는 것
+- [[매일 기록]] — 하루 한 줄
+- [[수집가의 오류]] — 모으는 것 ≠ 아는 것
+- [[유지보수]] — 개인 위키가 죽는 진짜 자리
+- [[LLM 위키]] — AI가 유지보수하는 개인 위키
+- [[그래프 뷰]] — 링크를 점과 선으로
+`;
+
 // ── 3편까지 (매일 기록이 1편과 어긋나고, 그래프 뷰 노트는 아무도 링크하지 않는다 → B6 lint 거리) ──
 const STAGE3 = [
   put(
@@ -294,29 +313,13 @@ const STAGE3 = [
   put(C_LLMW, N.llmw3()),
   put(C_GRAPH, N.graph()),
   put(C_DAILY, N.daily3()),
-  put(INDEX, `# 목차 (index.md)
-
-wiki 에 어떤 노트가 있는지 한 줄씩. AI가 ingest 때마다 갱신하고, 질문을 받으면 제일 먼저 본다.
-
-## 요약 (sources)
-- [[01-개인 위키가 뭔가]] — 머리 밖에 기록해 두고 꺼내 쓰는 두 번째 머리
-- [[02-왜 다들 실패하나]] — 모으기=알기 착각, 거창한 체계, 사람이 하는 유지보수
-- [[03-AI한테 시키는 법]] — raw/wiki 로 나누고 ingest · query · lint
-
-## 개념 (concepts)
-- [[개인 위키]] — 기록하기 + 잇기. 목적은 꺼내 쓰기
-- [[꺼내 쓰기]] — 저장만 하고 못 찾으면 없는 것
-- [[매일 기록]] — 하루 한 줄
-- [[수집가의 오류]] — 모으는 것 ≠ 아는 것
-- [[유지보수]] — 개인 위키가 죽는 진짜 자리
-- [[LLM 위키]] — AI가 유지보수하는 개인 위키
-- [[그래프 뷰]] — 링크를 점과 선으로
-`),
+  put(INDEX, INDEX3),
   append(LOG, `- ingest · ${R3} → 요약 1, 개념 2 새로 (LLM 위키 · 그래프 뷰), 매일 기록 노트 갱신, 목차 갱신
 `),
 ];
 
 // ── B5 물어보기 ──
+// 출처와 답 속 [[링크]] 는 2편까지 요리한 위키에 있는 노트만 쓴다 (tests/run.js 가 본다)
 const QUERY = [
   {
     q: '개인 위키는 왜 실패해?',
@@ -326,20 +329,27 @@ const QUERY = [
 2. **거창한 체계** — 폴더 열두 개, 태그 서른 개. 넣을 때마다 고민이 늘고, 고민이 늘면 안 넣어.
 3. **사람이 하는 유지보수** — 분류·잇기·요약은 매일 쌓여. 일주일은 되고 한 달은 안 돼 ([[유지보수]]).
 
-그래서 거꾸로 하면 돼: 체계는 최소, 넣기는 아무렇게나, 정리는 AI에게 ([[LLM 위키]]).`,
+그래서 거꾸로 하면 돼: 체계는 최소, 넣기는 아무렇게나, 정리는 AI에게 ([[개인 위키]]).`,
     sources: [SUM2, C_COLL, C_MAINT],
     save: 'wiki/answers/개인 위키는 왜 실패해.md',
   },
   {
     q: '매일 할 일은 뭐야?',
-    a: `딱 하나, [[매일 기록]]이야. 한 일 · 알게 된 것 · 메모를 아무렇게나 기록해.
+    a: `딱 하나, [[매일 기록]]이야. 한 일 · 알게 된 것 · 메모를 하루 세 줄, 아무렇게나 기록해. 형식은 상관없어.
 
-몇 줄이냐는 재료마다 말이 달라 — 1편은 세 줄, 3편은 한 줄. 공통점은 "적게, 매일". 나머지(분류·잇기·요약)는 전부 AI가 해 ([[LLM 위키]]).`,
-    sources: [C_DAILY, SUM1, SUM3],
+분류 · 잇기 · 요약 같은 [[유지보수]]는 매일 쌓여서 사람이 하면 금방 지쳐. 그건 AI에게 맡겨.`,
+    sources: [C_DAILY, SUM1, C_MAINT],
     save: 'wiki/answers/매일 할 일.md',
   },
   {
     q: 'AI한테는 정확히 뭘 시켜?',
+    // 3편(B6 에서 넣는 재료)을 요리하기 전에는 위키가 모르는 질문이다. SUM3 이 생기면 아래 답을 한다
+    needs: SUM3,
+    none: `**위키에 없어.**
+
+목차(index.md)와 관련 노트를 읽어 봤는데, 잇는 일을 AI에게 맡긴다는 말만 있고 AI에게 **무엇을 어떻게** 시키는지는 어디에도 없어. 그래서 지어내지 않고 "없다"고 말할게.
+
+그 내용이 담긴 재료(raw 폴더 속 파일)를 하나 넣고 요리(ingest)하면, 그때부터 답할 수 있어.`,
     a: `세 가지야 ([[LLM 위키]]).
 
 1. **ingest** — raw에 새 재료가 들어오면 읽고, wiki 노트를 쓰거나 고치고, 목차(index)와 작업 기록(log)을 갱신.
@@ -352,6 +362,9 @@ const QUERY = [
   },
 ];
 
+// 청소 뒤의 목차: 매일 기록 한 줄이 바뀌고 ingest 가 들어온다
+const INDEX_FIX = INDEX3.replace('- [[매일 기록]] — 하루 한 줄\n', '- [[매일 기록]] — 적게, 매일 (세 줄이든 한 줄이든)\n') + '- [[ingest]] — 새 재료를 읽고 wiki 를 고치는 동작\n';
+
 // ── B6 위키 청소 ──
 const LINT = {
   findings: [
@@ -363,6 +376,7 @@ const LINT = {
     put(C_DAILY, N.dailyFix()),
     put(C_LLMW, N.llmwFix()),
     put(C_INGEST, N.ingest()),
+    put(INDEX, INDEX_FIX),
     append(LOG, `- lint → 모순 1 (매일 기록: 세 줄 vs 한 줄) 해소, 고아 1 (그래프 뷰) 연결, 빠진 개념 1 (ingest) 추가
 `),
   ],
@@ -384,9 +398,9 @@ const SCHEMA = {
     put(C_LLMW, N.llmwFix('주말에 이번 주 메모를 raw 에 넣고 "ingest 해 줘" 한마디만 한다. 월요일엔 정리된 위키에 "지난주에 뭘 결정했지?" 하고 물어본다.')),
     put(C_GRAPH, N.graph('그래프 뷰를 열어 보니 "매일 기록" 점에 선이 잔뜩 몰려 있다. 위키에서 가장 자주 이어지는 중심 개념이라는 뜻이다.')),
     put(C_INGEST, N.ingest('회의록 하나를 raw 에 넣고 ingest 를 시키면, 요약 노트 하나가 생기고 "일정", "디자인 검토" 같은 개념 노트에도 내용이 더해진다.')),
-    append(LOG, `- 규칙 바뀜 (개념 노트에 예시 칸) → 기존 노트 다시 정리 · 개념 노트 8개에 "## 예시" 추가
+    append(LOG, `- 규칙 바뀜 (개념 노트에 예시 칸) → 기존 노트 다시 정리 · 개념 노트 {changed}개에 "## 예시" 추가
 `),
   ],
 };
 
-module.exports = { RAW, STAGES: { 1: STAGE1, 2: STAGE2, 3: STAGE3 }, QUERY, LINT, SCHEMA, PATHS: { SUM1, SUM2, SUM3, C_DAILY, C_GRAPH, INDEX, LOG } };
+module.exports = { RAW, STAGES: { 1: STAGE1, 2: STAGE2, 3: STAGE3 }, QUERY, LINT, SCHEMA, SOURCES_HEAD: '## 요약 (sources)', CONCEPTS_HEAD: '## 개념 (concepts)', ANSWERS_HEAD: '## 답변 (answers)', SOURCES_WORD: '출처', PATHS: { SUM1, SUM2, SUM3, C_DAILY, C_GRAPH, INDEX, LOG } };

@@ -1,5 +1,5 @@
 /*
- * LLM Wiki Tutor 1.0.4 — Obsidian plugin (built 2026-12-28)
+ * LLM Wiki Tutor 1.1.0 — Obsidian plugin (built 2026-12-28)
  * 소스: src/ (node scripts/build.js 로 이 파일을 만든다)
  * 고양이 렌더러는 Vault Pet (MIT) 에서 가져왔다.
  */
@@ -33,8 +33,13 @@ function __require(from) {
 __defs["core/checks"] = function (module, exports, require) {
 // 볼트 조건 판정. 레슨의 waitFor 가 기다리는 "사용자가 실제로 했나"를 여기서 본다.
 // 플러그인이 볼트·작업 영역 이벤트를 feed() 로 넣어 주면, 기다리는 조건을 다시 본다 (250ms 묶음).
-// 조건 함수는 (app, args) → boolean | Promise<boolean>. 경로는 엔진이 practice: 를 풀어서 넘긴다.
+// 조건 함수는 (app, args, plugin) → boolean | Promise<boolean>. 경로는 엔진이 practice: 를 풀어서 넘긴다.
 'use strict';
+const { writtenLines } = require('./written');
+const { freshRaws } = require('./raws');
+
+const SETTLE_MS = 5000; // AI 가 여러 노트를 이어서 쓰는 중일 수 있다. 이만큼 조용해지면 다 쓴 걸로 본다
+const POLL_MS = 1500; // 이벤트가 안 오는 변화(시간이 지나야 참이 되는 조건)도 놓치지 않게
 
 const isFolder = (f) => !!f && Array.isArray(f.children);
 const fileAt = (app, path) => {
@@ -45,15 +50,6 @@ const folderAt = (app, path) => {
   const f = app.vault.getAbstractFileByPath(path);
   return isFolder(f) ? f : null;
 };
-
-// 사람이 쓴 줄만 센다: 제목(#) 줄과 글머리표만 있는 빈 줄은 뺀다
-function writtenLines(text) {
-  return String(text || '')
-    .split('\n')
-    .filter((s) => !/^\s*#/.test(s))
-    .map((s) => s.replace(/^[\s\-*>]+(\[[ xX]\])?\s*/, '').trim())
-    .filter((s) => s.length >= 2);
-}
 
 const CONDS = {
   always: () => true,
@@ -90,8 +86,24 @@ const CONDS = {
     const it = leaf && leaf.view && leaf.view.fileItems && leaf.view.fileItems[path];
     return !!it && !it.collapsed;
   },
-  // since(ms) 뒤에 그 폴더 아래(하위 폴더 포함)에 새 파일이 생겼다 (실전 모드: AI 가 wiki/ 에 썼나)
-  newFileUnder: (app, { path, since = 0 }) => app.vault.getFiles().some((f) => f.path.startsWith(path + '/') && f.stat && f.stat.ctime >= since - 2000),
+  // since(ms) 뒤에 그 폴더 아래 파일이 생기거나 바뀌었고, 이제 조용하다 (실전 모드: AI 가 wiki/ 에 다 썼나).
+  // 새 파일만 보면 이미 있는 노트를 고치기만 한 경우를 영영 못 알아챈다
+  filesTouched: (app, { path, since = 0 }) => {
+    const times = app.vault
+      .getFiles()
+      .filter((f) => f.path.startsWith(path + '/') && f.stat)
+      .map((f) => Math.max(f.stat.ctime, f.stat.mtime))
+      .filter((t) => t >= since - 2000);
+    return times.length > 0 && Date.now() - Math.max(...times) >= SETTLE_MS;
+  },
+  // raw 폴더에 아직 요리 안 한 재료가 있다. 지금 쓰고 있는 노트는 세 줄이 되거나 손을 오래 멈출 때까지 기다린다
+  freshRaw: async (app, args, plugin) => {
+    const open = app.workspace.getActiveFile();
+    return (await freshRaws(plugin)).some((r) => {
+      const writing = open && open.path === r.file.path && writtenLines(r.content).length < 3;
+      return Date.now() - r.file.stat.mtime >= (writing ? SETTLE_MS * 4 : SETTLE_MS);
+    });
+  },
   // 폴더 안 파일 수
   fileCountIn: (app, { path, min = 1 }) => {
     const f = folderAt(app, path);
@@ -99,15 +111,32 @@ const CONDS = {
   },
 };
 
+// 얼마나 했나 [한 것, 할 것]. "지금 할 일" 칸이 1/3 처럼 보여 준다
+const PROGRESS = {
+  async linesWritten(app, { path, min = 3 }) {
+    const f = fileAt(app, path);
+    return [f ? Math.min(min, writtenLines(await app.vault.cachedRead(f)).length) : 0, min];
+  },
+};
+
 class Checks {
-  constructor(app) {
-    this.app = app;
+  constructor(plugin) {
+    this.plugin = plugin;
+    this.app = plugin.app;
+    this.activeAt = 0; // 사용자가 마지막으로 뭔가 한 때 (한창 쓰는 중엔 힌트를 띄우지 않는다)
+    this.poll = null;
     this.waiters = new Set();
     this.timer = null;
   }
 
+  // 사용자가 손을 움직이고 있다 (글쇠)
+  touch() {
+    this.activeAt = Date.now();
+  }
+
   // 볼트·작업 영역에서 무슨 일이 생겼다. 기다리는 조건을 곧 다시 본다
   feed() {
+    this.touch();
     if (!this.waiters.size) return;
     clearTimeout(this.timer);
     this.timer = setTimeout(() => this.recheck(), 250);
@@ -116,6 +145,7 @@ class Checks {
   async recheck() {
     for (const w of [...this.waiters]) {
       try {
+        if (w.onProgress && PROGRESS[w.cond]) w.onProgress(await PROGRESS[w.cond](this.app, w.args));
         if (await this.test(w.cond, w.args)) w.resolve(true);
       } catch (e) {
         console.error('[LLM Wiki Tutor] check', w.cond, e);
@@ -126,28 +156,37 @@ class Checks {
   async test(cond, args) {
     const f = CONDS[cond];
     if (!f) throw new Error('unknown condition ' + cond);
-    return !!(await f(this.app, args || {}));
+    return !!(await f(this.app, args || {}, this.plugin));
   }
 
   // 조건이 참이 될 때까지 기다리는 표. { promise, done, cancel }
-  wait(cond, args) {
-    const w = { cond, args, done: false };
+  wait(cond, args, onProgress) {
+    const w = { cond, args, onProgress, done: false };
     w.promise = new Promise((res) => {
       w.resolve = (v) => {
         if (w.done) return;
         w.done = true;
-        this.waiters.delete(w);
+        this.drop(w);
         res(v);
       };
     });
     w.cancel = () => {
       w.done = true;
-      this.waiters.delete(w);
+      this.drop(w);
     };
     this.waiters.add(w);
+    if (!this.poll) this.poll = setInterval(() => this.recheck(), POLL_MS);
+    if (onProgress && PROGRESS[cond]) PROGRESS[cond](this.app, args).then((v) => !w.done && onProgress(v)).catch(() => {});
     // 지금 이미 참이면 바로
     this.test(cond, args).then((ok) => ok && w.resolve(true)).catch(() => {});
     return w;
+  }
+
+  drop(w) {
+    this.waiters.delete(w);
+    if (this.waiters.size) return;
+    clearInterval(this.poll);
+    this.poll = null;
   }
 
   cancelAll() {
@@ -161,12 +200,14 @@ module.exports = { Checks, CONDS, writtenLines };
 
 __defs["core/clipboard"] = function (module, exports, require) {
 // 복붙 길. 플러그인은 LLM 을 부르지 않는다. 대신
-//  build()  : 규칙 파일 + 목차 + 아직 요리(ingest) 안 한 재료를 프롬프트 한 덩어리로 묶는다 (사용자가 복사해서 자기 AI 에 붙여넣는다)
+//  build()  : 규칙 파일 + 목차 + 관련 노트 + 할 일(요리 · 물어보기 · 청소)을 프롬프트 한 덩어리로 묶는다 (사용자가 복사해서 자기 AI 에 붙여넣는다)
 //  parse()  : AI 의 답에서 `=== FILE: wiki/… ===` ~ `=== END ===` 블록을 꺼내 쓰기 목록으로 만든다
-// 경로는 wiki/ 아래만 받는다. 하나도 못 찾으면 null — 부르는 쪽이 통째로 한 쪽에 저장한다.
+// 경로는 wiki/ 아래만 받는다. 하나도 못 찾으면 null — 부르는 쪽이 통째로 한 노트에 저장할지 정한다.
+// 작업 기록(wiki/log.md)은 AI 에게 맡기지 않는다. 지난 기록 전부를 다시 쓰게 하면 줄이 빠지기 쉬워서, 플러그인이 한 줄 덧붙인다.
 'use strict';
+const { base } = require('./raws');
 
-const FILE_RE = /===\s*FILE:\s*(.+?)\s*===\r?\n([\s\S]*?)\r?\n?===\s*END\s*===/g;
+const CAP = 60_000; // 프롬프트에 싣는 재료 · 노트의 글자 수 한도 (채팅창에 붙일 수 있는 만큼)
 
 const SPEC = {
   ko: `출력 규격 — 만들거나 고칠 노트마다 아래 형식으로만 쓰고, 형식 밖의 말은 쓰지 마.
@@ -174,40 +215,67 @@ const SPEC = {
 (노트 내용 전체)
 === END ===
 - 요약은 wiki/sources/, 개념은 wiki/concepts/ 아래.
+- 이미 있는 노트를 고칠 때는 [지금 있는 노트]의 내용을 살려서 고친 전체를 써. 내용이 안 실린 노트는 고치지 말고 링크만 걸어.
 - wiki/index.md 는 통째로 다시 써서 같은 형식으로 포함해.
-- wiki/log.md 는 기존 내용 뒤에 "- ingest · <재료 이름> → <무엇을 썼는지>" 한 줄을 덧붙인 전체를 포함해.`,
-  en: `Output format — for every page you create or update, write only in this form and nothing outside it.
-=== FILE: wiki/<folder>/<page name>.md ===
-(full page content)
+- wiki/log.md 는 쓰지 마. 작업 기록은 따로 남겨.`,
+  en: `Output format — for every note you create or update, write only in this form and nothing outside it.
+=== FILE: wiki/<folder>/<note name>.md ===
+(full note content)
 === END ===
 - Summaries go under wiki/sources/, concepts under wiki/concepts/.
+- When you update a note that already exists, keep what is in [Current notes] and write the full updated note. Don't rewrite notes whose content isn't included here; just link to them.
 - Rewrite wiki/index.md in full and include it in the same form.
-- Include wiki/log.md in full with one new line appended: "- ingest · <ingredient> → <what you wrote>".`,
+- Don't write wiki/log.md. The work log is kept separately.`,
   zh: `输出格式 — 每篇要新建或修改的笔记，只按下面的格式写，格式之外什么都不要写。
 === FILE: wiki/<文件夹>/<笔记名>.md ===
 （笔记全文）
 === END ===
 - 摘要放在 wiki/sources/ 下，概念放在 wiki/concepts/ 下。
+- 修改已有笔记时，保留【现有笔记】里的内容，写出修改后的全文。没有附上内容的笔记不要改，只加链接。
 - wiki/index.md 整篇重写，用同样的格式一起给出。
-- wiki/log.md 在原有内容后面加一行 "- ingest · <食材名> → <写了什么>"，给出加完后的全文。`,
+- 不要写 wiki/log.md。工作记录另外保存。`,
 };
 
 const QUERY_SPEC = {
-  ko: `답은 평소 말로 쓰되, 어느 노트를 보고 답했는지 [[노트 이름]]으로 출처를 달아. 위키에 없는 내용이면 "위키에 없다"고 말해.
-답을 위키에 저장할 수 있게 마지막에 아래 형식으로 한 번 더 써 줘.
+  ko: `답은 평소 말로 쓰되, 어느 노트를 보고 답했는지 [[노트 이름]]으로 출처를 달아. 위키에 없는 내용이면 지어내지 말고 "위키에 없다"고 말해.
+위키에 있어서 답했다면, 저장할 수 있게 마지막에 아래 형식으로 한 번 더 써 줘.
 === FILE: wiki/answers/<질문을 짧게>.md ===
 (답 + 출처)
 === END ===`,
-  en: `Answer in plain words and cite the pages you used as [[page name]]. If the wiki has nothing, say so.
-So the answer can be saved, repeat it once at the end in this form:
+  en: `Answer in plain words and cite the notes you used as [[note name]]. If the wiki doesn't have it, don't make it up; say so.
+If you could answer from the wiki, repeat the answer once at the end in this form so it can be saved:
 === FILE: wiki/answers/<short question>.md ===
 (answer + sources)
 === END ===`,
-  zh: `用平常的话回答，并用 [[笔记名]] 注明你参考了哪些笔记。维基里没有的内容，就说"维基里没有"。
-为了能把回答存进维基，最后再按下面的格式写一遍：
+  zh: `用平常的话回答，并用 [[笔记名]] 注明你参考了哪些笔记。维基里没有的内容不要编造，就说“维基里没有”。
+如果能根据维基回答，最后再按下面的格式写一遍，方便保存：
 === FILE: wiki/answers/<简短的问题>.md ===
 （回答 + 出处）
 === END ===`,
+};
+
+const LINT_SPEC = {
+  ko: `먼저 찾은 것을 번호를 붙여 짧게 말해 줘: 서로 어긋나는 내용, 낡은 내용, 아무도 링크하지 않는 노트, 있어야 하는데 없는 개념 노트.
+그다음 고친 노트를 아래 형식으로 써 줘. 저장하기 전에 내가 하나씩 보고 정할게. 고칠 게 없으면 "고칠 것 없음"이라고만 말해.
+=== FILE: wiki/<폴더>/<노트 이름>.md ===
+(고친 노트 내용 전체)
+=== END ===
+- 재료(raw)에 근거가 없는 내용은 새로 지어내지 마.
+- 새 노트를 만들었으면 wiki/index.md 도 통째로 다시 써서 포함해. wiki/log.md 는 쓰지 마.`,
+  en: `First list what you found, briefly and numbered: contradictions, stale content, notes nothing links to, and concept notes that should exist but don't.
+Then write the fixed notes in the form below. I will review them before anything is saved. If there is nothing to fix, just say "Nothing to fix".
+=== FILE: wiki/<folder>/<note name>.md ===
+(full fixed note)
+=== END ===
+- Don't make up content that has no basis in the ingredients (raw).
+- If you created a new note, also rewrite wiki/index.md in full and include it. Don't write wiki/log.md.`,
+  zh: `先把发现的问题编号、简短地列出来：互相矛盾的内容、过时的内容、没有任何链接指向的笔记、应该有却没有的概念笔记。
+然后按下面的格式写出改好的笔记。保存之前我会先看一遍再决定。没有要改的，就只说“没有要改的”。
+=== FILE: wiki/<文件夹>/<笔记名>.md ===
+（改好的笔记全文）
+=== END ===
+- 食材（raw）里没有依据的内容不要编造。
+- 如果新建了笔记，把 wiki/index.md 也整篇重写并一起给出。不要写 wiki/log.md。`,
 };
 
 // 프롬프트 머리 · 칸 이름
@@ -215,19 +283,28 @@ const WORDS = {
   ko: {
     head: '너는 아래 규칙 파일(AGENTS.md)대로 일하는 위키 관리자야. 규칙을 먼저 읽고 그대로 따라.',
     raws: '[새 재료 — raw/ 에 들어온 것. 읽기만 하고 고치지 마]',
+    notes: '[지금 있는 노트]',
+    omitted: '[이름만 — 길어서 내용은 뺀 노트]',
     task: '할 일: 위 재료를 ingest 해.',
+    lint: '할 일: 위 위키를 lint 해.',
     question: '질문',
   },
   en: {
     head: 'You are the wiki keeper who works by the rules file (AGENTS.md) below. Read the rules first and follow them exactly.',
     raws: '[New ingredients in raw/ — read only, never edit]',
+    notes: '[Current notes]',
+    omitted: '[Names only — notes left out because of length]',
     task: 'Task: ingest the ingredients above.',
+    lint: 'Task: lint the wiki above.',
     question: 'Question',
   },
   zh: {
     head: '你是按下面的规则文件（AGENTS.md）工作的维基管理员。先读规则，再严格照做。',
     raws: '[新食材 — 放进 raw/ 的文件。只读，不要修改]',
+    notes: '【现有笔记】',
+    omitted: '【只列名字 — 因篇幅省略内容的笔记】',
     task: '任务：ingest 上面的食材。',
+    lint: '任务：lint 上面的维基。',
     question: '问题',
   },
 };
@@ -236,50 +313,209 @@ function section(title, body) {
   return `[${title}]\n${String(body || '').trim()}\n`;
 }
 
-// kind: 'ingest' | 'query'. ctx = { lang, agents, index, raws: [{ name, content }], question }
+// kind: 'ingest' | 'query' | 'lint'
+// ctx = { lang, agents, index, raws: [{ name, content }], notes: [{ path, content }], omitted: [경로], question }
 function build(kind, ctx) {
   const lang = WORDS[ctx.lang] ? ctx.lang : 'ko';
   const W = WORDS[lang];
   const parts = [W.head, '', section('AGENTS.md', ctx.agents), section('wiki/index.md', ctx.index)];
+  if (ctx.notes && ctx.notes.length) {
+    parts.push(W.notes);
+    for (const n of ctx.notes) parts.push(`=== NOTE: ${n.path} ===\n${String(n.content).trim()}\n=== END ===`);
+    parts.push('');
+  }
+  if (ctx.omitted && ctx.omitted.length) parts.push(W.omitted, ...ctx.omitted.map((p) => `- ${p}`), '');
   if (kind === 'ingest') {
     parts.push(W.raws);
     for (const r of ctx.raws) parts.push(`=== RAW: raw/${r.name} ===\n${String(r.content).trim()}\n=== END ===`);
     parts.push('', W.task, SPEC[lang]);
-  } else {
-    parts.push(section(W.question, ctx.question), QUERY_SPEC[lang]);
-  }
+  } else if (kind === 'lint') parts.push(W.lint, LINT_SPEC[lang]);
+  else parts.push(section(W.question, ctx.question), QUERY_SPEC[lang]);
   return parts.join('\n');
 }
 
-// 경로를 wiki/… 로 정리한다. 못 쓰는 경로면 null
+// 이 AI 에게 먼저 보여 줄 노트를 고른다: 할 일의 글(needle = 새 재료나 질문)과 말이 겹치는 노트부터, 같으면 요즘 고친 것부터.
+// notes = [{ path, content, mtime }] → { notes, omitted: [경로] }
+const words = (s) => [...new Set(String(s).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 2))];
+function pickNotes(notes, needle, cap = CAP) {
+  const text = String(needle || '').toLowerCase();
+  const asked = text.length < 500 ? words(text) : [];
+  const score = (n) => {
+    const name = base(n.path).toLowerCase();
+    const body = String(n.content).toLowerCase();
+    return (text.includes(name) ? 10 : 0) + words(name).filter((w) => text.includes(w)).length * 2 + asked.filter((w) => body.includes(w)).length;
+  };
+  const list = notes.map((n) => ({ n, s: score(n) })).sort((a, b) => b.s - a.s || (b.n.mtime || 0) - (a.n.mtime || 0));
+  const out = { notes: [], omitted: [] };
+  let left = cap;
+  for (const { n } of list) {
+    if (n.content.length <= left) {
+      left -= n.content.length;
+      out.notes.push(n);
+    } else out.omitted.push(n.path);
+  }
+  return out;
+}
+
+// 한 번에 싣는 재료 (적어도 하나). 나머지는 다음 요리로
+function pickRaws(raws, cap = CAP) {
+  const out = [];
+  let left = cap;
+  for (const r of raws) {
+    if (out.length && r.content.length > left) continue;
+    out.push(r);
+    left -= r.content.length;
+  }
+  return out;
+}
+
+// 경로를 wiki/… 로 정리한다. 못 쓰는 경로면 null. 파일 이름에 못 쓰는 글자와 링크를 깨는 글자는 뺀다
 function cleanPath(p, root) {
-  let s = String(p).trim().replace(/\\/g, '/').replace(/^["'`]|["'`]$/g, '');
+  let s = String(p).trim().replace(/\\/g, '/').replace(/^["'`]+|["'`]+$/g, '');
   if (root && s.startsWith(root + '/')) s = s.slice(root.length + 1);
   s = s.replace(/^\.?\//, '');
-  if (!s.startsWith('wiki/')) return null;
-  if (s.includes('..') || s.includes(':') || !s.endsWith('.md')) return null;
-  return s;
+  if (!s.startsWith('wiki/') || /<[^>]*>/.test(s)) return null;
+  const parts = s.split('/').map((x) => x.replace(/[:*?"<>|#^[\]]/g, '').trim());
+  if (parts.length < 2 || parts.some((x) => !x || /^\.+$/.test(x))) return null;
+  s = parts.join('/');
+  if (/\.md$/i.test(s)) s = s.replace(/\.md$/i, '.md');
+  else if (/\.(canvas|base|txt|html?|json|js|css|png|jpe?g|pdf)$/i.test(s)) return null;
+  else s += '.md';
+  return base(s) ? s : null;
+}
+
+const HEAD_RE = /^[\s>*`#]*===+\s*FILE:\s*(.+?)\s*===+[\s*`]*$/i;
+const END_RE = /^[\s>*`]*===+\s*END\s*===+[\s*`]*$/i;
+const isFence = (l) => /^\s*(```|~~~)/.test(l);
+
+// 채팅 앱은 답이나 노트 하나하나를 코드 칸(```)으로 감싸곤 한다. 그 껍데기만 벗긴다
+function unfence(lines) {
+  let a = 0;
+  let b = lines.length;
+  const trim = () => {
+    while (a < b && !lines[a].trim()) a++;
+    while (b > a && !lines[b - 1].trim()) b--;
+  };
+  trim();
+  if (b - a >= 2 && /^\s*(```|~~~)\s*(markdown|md)?\s*$/i.test(lines[a]) && /^\s*(```|~~~)\s*$/.test(lines[b - 1])) {
+    a++;
+    b--;
+  } else if (b > a && /^\s*(```|~~~)\s*$/.test(lines[b - 1]) && lines.slice(a, b).filter(isFence).length % 2) b--;
+  trim();
+  return lines.slice(a, b).join('\n');
 }
 
 // AI 답 → { files: [{ path, content }], skipped: [원래 경로] } 또는 null (블록이 하나도 없음)
+// END 가 빠져도 다음 FILE 이나 글 끝까지를 그 노트로 본다. 같은 경로가 두 번 나오면 뒤엣것을 쓴다
 function parse(text, root) {
-  const files = [];
+  const files = new Map();
   const skipped = [];
-  let m;
-  FILE_RE.lastIndex = 0;
-  while ((m = FILE_RE.exec(String(text || '')))) {
-    const path = cleanPath(m[1], root);
-    if (!path) {
-      skipped.push(m[1].trim());
-      continue;
-    }
-    files.push({ path, content: m[2].replace(/\s+$/, '') + '\n' });
+  let name = null;
+  let body = [];
+  const close = () => {
+    if (name == null) return;
+    const path = cleanPath(name, root);
+    const content = unfence(body);
+    if (path === 'wiki/log.md') {
+      // 작업 기록은 플러그인이 적는다
+    } else if (!path || !content) skipped.push(name);
+    else files.set(path, { path, content: content + '\n' });
+    name = null;
+    body = [];
+  };
+  let any = false;
+  for (const line of String(text || '').replace(/\r\n?/g, '\n').split('\n')) {
+    const m = line.match(HEAD_RE);
+    if (m) {
+      close();
+      any = true;
+      name = m[1].trim();
+    } else if (END_RE.test(line)) close();
+    else if (name != null) body.push(line);
   }
-  if (!files.length && !skipped.length) return null;
-  return { files, skipped };
+  close();
+  return any ? { files: [...files.values()], skipped } : null;
 }
 
-module.exports = { build, parse, cleanPath, SPEC, QUERY_SPEC };
+// AI 의 답이 아니라 우리가 준 프롬프트를 그대로 붙여넣었나 (흔한 실수)
+const isPrompt = (text) => Object.values(WORDS).some((W) => String(text || '').includes(W.head));
+
+module.exports = { build, parse, pickNotes, pickRaws, cleanPath, isPrompt, SPEC, QUERY_SPEC, LINT_SPEC };
+
+};
+
+__defs["core/day"] = function (module, exports, require) {
+// 날짜 (사용자 컴퓨터의 지금 시각대). toISOString 은 UTC 라 한국에선 아침 9시까지 어제로 나온다. 날짜가 필요하면 여기 것을 쓴다
+'use strict';
+
+const two = (n) => String(n).padStart(2, '0');
+
+// 오늘(+ offset 일)을 'YYYY-MM-DD' 로
+function localDay(offset = 0) {
+  const d = new Date();
+  d.setDate(d.getDate() + offset);
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+}
+
+// 파일 이름에 쓸 수 있는 지금 시각 'YYYY-MM-DD HHMM'
+function localStamp() {
+  const d = new Date();
+  return `${localDay()} ${two(d.getHours())}${two(d.getMinutes())}`;
+}
+
+module.exports = { localDay, localStamp };
+
+};
+
+__defs["core/diff"] = function (module, exports, require) {
+// 줄 단위 차이. 미리보기에서 "고침"인 노트의 바뀐 줄만 보여 줄 때 쓴다
+'use strict';
+
+const MAX = 400; // 이보다 긴 노트는 표가 너무 커진다. 앞뒤 같은 줄을 떼고도 길면 통째로 바뀐 걸로 본다
+
+// → [{ type: 'same' | 'add' | 'del', text }]
+function diffLines(before, after) {
+  const a = String(before || '').replace(/\n$/, '').split('\n');
+  const b = String(after || '').replace(/\n$/, '').split('\n');
+  let s = 0;
+  while (s < a.length && s < b.length && a[s] === b[s]) s++;
+  let e = 0;
+  while (e < a.length - s && e < b.length - s && a[a.length - 1 - e] === b[b.length - 1 - e]) e++;
+  const x = a.slice(s, a.length - e);
+  const y = b.slice(s, b.length - e);
+  const row = (type) => (text) => ({ type, text });
+  let mid;
+  if (x.length > MAX || y.length > MAX) mid = [...x.map(row('del')), ...y.map(row('add'))];
+  else {
+    const L = Array.from({ length: x.length + 1 }, () => new Uint16Array(y.length + 1));
+    for (let i = x.length - 1; i >= 0; i--) for (let j = y.length - 1; j >= 0; j--) L[i][j] = x[i] === y[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+    mid = [];
+    let i = 0;
+    let j = 0;
+    while (i < x.length || j < y.length) {
+      if (i < x.length && j < y.length && x[i] === y[j]) {
+        mid.push(row('same')(x[i++]));
+        j++;
+      } else if (i < x.length && (j >= y.length || L[i + 1][j] >= L[i][j + 1])) mid.push(row('del')(x[i++]));
+      else mid.push(row('add')(y[j++]));
+    }
+  }
+  return [...a.slice(0, s).map(row('same')), ...mid, ...a.slice(a.length - e).map(row('same'))];
+}
+
+// 바뀐 줄과 그 앞뒤 한 줄만. 건너뛴 자리는 { type: 'gap' }
+function changedOnly(rows, around = 1) {
+  const keep = rows.map((_, i) => rows.slice(Math.max(0, i - around), i + around + 1).some((r) => r.type !== 'same'));
+  const out = [];
+  rows.forEach((r, i) => {
+    if (keep[i]) out.push(r);
+    else if (out.length && out[out.length - 1].type !== 'gap') out.push({ type: 'gap', text: '…' });
+  });
+  while (out.length && out[out.length - 1].type === 'gap') out.pop();
+  return out;
+}
+
+module.exports = { diffLines, changedOnly };
 
 };
 
@@ -291,9 +527,11 @@ const { ALL } = require('./lessons');
 const replay = require('./replay');
 const realmode = require('./realmode');
 const { samples } = require('./samples');
+const review = require('./review');
+const { localDay } = require('./day');
 
-const HINT_MS = 30_000; // 이만큼 막히면 힌트
-const ASK_MS = 30_000; // 힌트 뒤 이만큼 더 막히면 "대신 해 줄까?"
+const HINT_MS = 30_000; // 손을 놓은 지 이만큼 되면 힌트 (쓰는 중에는 세지 않는다)
+const ASK_MS = 30_000; // 힌트 뒤 또 이만큼이면 "대신 해 줄까?" (한 번만 묻는다. 그 뒤로는 "지금 할 일" 칸의 버튼으로)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 class Engine {
@@ -302,6 +540,8 @@ class Engine {
     this.app = plugin.app;
     this.token = 0;
     this.running = false;
+    this.job = null; // 레슨이 아닌 일(복습 퀴즈 · 내 위키 요리)을 하는 중이면 그 이름
+    this.task = null; // 지금 할 일 { text, have, need, help }
   }
 
   get host() {
@@ -320,6 +560,8 @@ class Engine {
   get progress() {
     const st = this.plugin.state;
     if (!st.progress) st.progress = { lessonId: null, stepIndex: 0, vars: {}, finished: [] };
+    // back: 마친 레슨을 다시 보는 동안 원래 하던 자리. quiz: 복습 상자 (core/review.js)
+    if (!st.progress.quiz) st.progress.quiz = {};
     return st.progress;
   }
 
@@ -329,19 +571,42 @@ class Engine {
   lesson(id) {
     return ALL.find((l) => l.id === id) || null;
   }
-  nextLesson(id) {
-    const i = ALL.findIndex((l) => l.id === id);
-    return i >= 0 ? ALL[i + 1] || null : null;
+  // 다음에 들을 레슨: 아직 안 마친 첫 레슨
+  nextUp() {
+    return ALL.find((l) => !this.progress.finished.includes(l.id)) || null;
+  }
+  allDone() {
+    return !this.nextUp();
+  }
+  // 마친 레슨을 다시 보는 중
+  reviewing() {
+    const p = this.progress;
+    return !!p.lessonId && p.finished.includes(p.lessonId) && p.stepIndex < (this.lesson(p.lessonId) || { steps: [] }).steps.length;
+  }
+
+  // 노트 이름 · 내용의 언어 (연습 폴더를 만들 때 굳힌 것)
+  get lang() {
+    return this.practice.lang();
+  }
+
+  vars() {
+    return { root: this.practice.root(), folderWindow: this.T.t(process.platform === 'darwin' ? 'os.mac' : 'os.win'), ...this.progress.vars };
   }
 
   // { ko, en } 글을 지금 언어로. {root} 같은 자리표시도 채운다
   text(o) {
-    return this.T.pick(o, { root: this.practice.root(), ...this.progress.vars });
+    return this.T.pick(o, this.vars());
+  }
+
+  // 볼트에 쓸 글. 고양이 말과 달리 노트 언어를 따른다
+  content(o) {
+    const one = o && typeof o === 'object' ? (o[this.lang] != null ? o[this.lang] : o.ko) : o;
+    return this.T.pick(one, this.vars());
   }
 
   // 경로. { ko, en } 꼴이면 지금 언어 것을 고른 뒤 practice: 를 푼다
   path(p) {
-    if (p && typeof p === 'object') p = this.text(p);
+    if (p && typeof p === 'object') p = p[this.lang] != null ? p[this.lang] : p.ko;
     return this.practice.resolve(p);
   }
 
@@ -355,7 +620,7 @@ class Engine {
 
   // 'folder:practice:raw' → 'folder:<루트>/raw'. { ko, en } 꼴도 받는다
   anchor(a) {
-    if (a && typeof a === 'object') a = this.text(a);
+    if (a && typeof a === 'object') a = a[this.lang] != null ? a[this.lang] : a.ko;
     if (typeof a !== 'string') return a;
     const m = a.match(/^(folder|file):(practice:.*)$/);
     return m ? `${m[1]}:${this.path(m[2])}` : a;
@@ -363,11 +628,29 @@ class Engine {
 
   /* ── 시작 · 이어 하기 · 멈춤 ── */
 
+  // 진행 지도에서 레슨을 눌렀다. 하던 레슨이면 이어 하고, 마친 레슨이면 하던 자리에 책갈피를 꽂고 다시 본다
+  async open(lessonId) {
+    const p = this.progress;
+    const L = this.lesson(lessonId);
+    if (!L) return;
+    if (p.back && p.back.lessonId === lessonId) {
+      this.stop();
+      this.goBack();
+      return this.resume();
+    }
+    if (lessonId === p.lessonId && p.stepIndex < L.steps.length) return this.resume();
+    return this.start(lessonId);
+  }
+
+  // 레슨을 첫 단계부터
   async start(lessonId) {
     const why = this.lockedText(lessonId);
     if (why) return this.plugin.notice(why);
     this.stop();
     const p = this.progress;
+    const cur = this.lesson(p.lessonId);
+    if (!p.finished.includes(lessonId)) p.back = null;
+    else if (cur && p.lessonId !== lessonId && !p.finished.includes(p.lessonId)) p.back = { lessonId: p.lessonId, stepIndex: p.stepIndex, vars: p.vars };
     p.lessonId = lessonId;
     p.stepIndex = 0;
     p.vars = {};
@@ -375,19 +658,92 @@ class Engine {
     return this.run();
   }
 
+  // 책갈피 자리로 돌아간다 (돌리지는 않는다)
+  goBack() {
+    const p = this.progress;
+    if (!p.back) return false;
+    Object.assign(p, { lessonId: p.back.lessonId, stepIndex: p.back.stepIndex, vars: p.back.vars || {}, back: null });
+    return true;
+  }
+
   async resume() {
     if (this.running) return;
     const p = this.progress;
-    if (!p.lessonId) return this.start(ALL[0].id);
-    if (!this.lesson(p.lessonId)) return this.start(ALL[0].id);
+    const L = this.lesson(p.lessonId);
+    if (!L) return this.start(ALL[0].id);
+    if (p.stepIndex > 0 && p.stepIndex < L.steps.length) {
+      p.stepIndex = this.rewind(L, p.stepIndex);
+      return this.run(L);
+    }
     return this.run();
+  }
+
+  // 이어 할 자리. 기다리기 · 연출 단계에서 끊겼으면 무엇을 하라고 했는지 말한 곳까지 되감는다.
+  // 볼트에 쓰는 단계는 넘어가지 않는다 (같은 걸 두 번 만들지 않게)
+  rewind(L, at) {
+    const talks = (s) => !!(s.say || s.card || s.faq || s.quiz);
+    const wall = (s) => !!(s.replay || s.real || s.write || s.writes || s.if !== undefined || s.command || s.showInFolder);
+    if (talks(L.steps[at])) return at;
+    for (let i = at - 1; i >= 0; i--) {
+      if (talks(L.steps[i])) return i;
+      if (wall(L.steps[i])) return at;
+    }
+    return at;
+  }
+
+  // 이어 하기 전에 그 자리의 화면을 되살린다: 열려 있던 노트 · 그래프 뷰, 가리키던 곳, 고양이 자세
+  async restore(L, at, live) {
+    let view = null;
+    let point = null;
+    let mood = 'idle';
+    let prop = null;
+    for (const s of L.steps.slice(0, at)) {
+      if (s.open) view = s.open;
+      for (const w of s.writes || (s.write ? [s.write] : [])) if (w.open) view = w.path;
+      if (s.command === 'graph:open') view = 'graph';
+      if (s.do === 'point') point = s;
+      if (s.do === 'unpoint') point = null;
+      if (s.do === 'mood') mood = s.mood;
+      if (s.do === 'prop') prop = s.on === false ? null : s.key;
+    }
+    if (view === 'graph') await this.openGraph();
+    else if (view) await this.openNote(this.path(view));
+    if (!live()) return;
+    this.host.mood(mood);
+    if (prop) this.host.prop(prop, true);
+    await this.host.say(this.T.t('engine.welcomeBack', { title: this.text(L.title) }));
+    if (live() && point) await this.runDo(point);
+  }
+
+  async openNote(path) {
+    const f = this.app.vault.getAbstractFileByPath(path);
+    if (!f || Array.isArray(f.children)) return false;
+    // 이미 열려 있으면 그 탭으로 간다 (같은 노트를 두 탭에 띄우지 않게)
+    const open = this.app.workspace.getLeavesOfType('markdown').find((l) => l.view && l.view.file && l.view.file.path === path);
+    if (open) this.app.workspace.setActiveLeaf(open, { focus: true });
+    else await this.app.workspace.getLeaf(false).openFile(f, { active: true });
+    return true;
+  }
+
+  // 그래프 뷰. 이미 열려 있으면 그걸 앞으로 (명령을 또 부르면 탭이 하나 더 생긴다)
+  async openGraph() {
+    const leaf = this.app.workspace.getLeavesOfType('graph')[0];
+    if (leaf) {
+      await this.app.workspace.revealLeaf(leaf);
+      this.app.workspace.setActiveLeaf(leaf, { focus: false });
+    } else this.app.commands.executeCommandById('graph:open');
   }
 
   async restart() {
     this.stop();
+    const st = this.plugin.state;
     const p = this.progress;
-    p.finished = [];
-    this.plugin.state.snapshots = {};
+    // 한 번 졸업했으면 다시 듣는 동안에도 "내 위키"와 습관 코치는 그대로 쓴다
+    if (this.plugin.habit.graduated()) st.graduated = true;
+    // 노트를 남기고 수업만 처음부터: 그 노트들을 옛 내용으로 덮지 않는다 (core/replay.js)
+    p.keepNotes = !!this.app.vault.getAbstractFileByPath(this.practice.resolve('practice:wiki'));
+    Object.assign(p, { finished: [], back: null, quiz: {} });
+    st.snapshots = {};
     return this.start(ALL[0].id);
   }
 
@@ -410,7 +766,7 @@ class Engine {
   // 레슨을 건너뛸 때 그 레슨이 만들었어야 할 쓰기 (연출 · 기다리기 · 질문 없이)
   // fallback 은 사용자가 직접 쓰는 부분을 대신 채우는 쓰기라, 이번에 새로 만드는 노트에만 붙인다
   skipWrites(L) {
-    const S = samples(this.T.lang);
+    const S = samples(this.lang);
     const out = [];
     const add = (list, fallback) => {
       for (const w of [].concat(list)) out.push({ w, fallback, lid: L.id });
@@ -421,7 +777,7 @@ class Engine {
       else if (s.replay === 'raw') add({ op: 'put', path: 'practice:raw/' + S.RAW[s.n - 1].name, content: S.RAW[s.n - 1].content }, false);
       else if (s.replay === 'ingest') add(S.STAGES[s.stage], false);
       else if (s.replay === 'lint') add(S.LINT.fix, false);
-      else if (s.replay === 'schema') add([{ op: 'append', path: 'practice:AGENTS.md', content: S.SCHEMA.rule }, ...S.SCHEMA.after], false);
+      else if (s.replay === 'schema') add([{ op: 'append', path: 'practice:AGENTS.md', content: S.SCHEMA.rule }, ...S.SCHEMA.after.map((w) => (w.op === 'append' ? { ...w, content: w.content.replace('{changed}', S.SCHEMA.after.length - 1) } : w))], false);
     }
     return out;
   }
@@ -431,9 +787,10 @@ class Engine {
     const { vault } = this.app;
     const ops = [];
     const made = new Map(); // 이번에 만들거나 새로 쓰는 노트 (경로 → 쓰기). 뒤따르는 덧붙이기는 그 내용에 합친다
+    const S = samples(this.lang);
     for (const { w, fallback, lid } of list.flatMap((L) => this.skipWrites(L))) {
       const path = this.path(w.path);
-      const content = w.content ? this.text(w.content) : '';
+      const content = w.content ? this.content(w.content) : '';
       if (w.op === 'append') {
         const host = made.get(path);
         // 빈 목록 한 줄('- ')만 있는 노트는 덧붙일 글로 바꾼다
@@ -441,24 +798,30 @@ class Engine {
         else if (!fallback) ops.push({ op: 'append', path, content, lid });
         continue;
       }
-      if ((w.op === 'folder' || w.op === 'note') && (vault.getAbstractFileByPath(path) || made.has(path))) continue;
-      const o = { op: w.op, path, content, lid };
+      const old = vault.getAbstractFileByPath(path);
+      if ((w.op === 'folder' || w.op === 'note') && (old || made.has(path))) continue;
+      // 이미 더 뒤 단계의 노트가 있으면 옛 내용으로 되돌리지 않는다 (판정은 체험 모드와 같다). 재료는 있으면 그대로 둔다
+      let body = content;
+      if (w.op === 'put' && old) {
+        if (w.path.startsWith('practice:raw/')) continue;
+        body = replay.settle(this, S, { ...w, content }, await vault.read(old), this.lesson(lid));
+        if (body == null) continue;
+      }
+      const o = { op: w.op, path, content: body, lid };
       ops.push(o);
       if (w.op !== 'folder') made.set(path, o);
     }
     const same = (x) => x;
-    const shown = ops.filter((o) => o.op !== 'append').map((o) => this.practice.describe(o, same));
+    // 여러 단계가 고쳐 쓰는 노트는 마지막 것만 보여 준다
+    const shown = [];
+    for (const o of ops.filter((o, i) => o.op !== 'put' || !ops.slice(i + 1).some((x) => x.path === o.path && x.op === 'put'))) if (o.op !== 'append' || !(await this.contains(o.path, o.content))) shown.push(this.practice.describe(o, same));
     if (shown.length && !(await this.plugin.confirmWrites(shown))) return false;
     for (const o of ops) {
-      if (o.op === 'append') {
-        // 이미 들어 있는 글은 다시 붙이지 않는다 (레슨을 반쯤 하다가 건너뛴 경우)
-        const f = vault.getAbstractFileByPath(o.path);
-        if (!f || Array.isArray(f.children) || (await vault.read(f)).includes(o.content)) continue;
-      }
+      // 이미 들어 있는 글은 다시 붙이지 않는다 (레슨을 반쯤 하다가 건너뛴 경우)
+      if (o.op === 'append' && (!vault.getAbstractFileByPath(o.path) || (await this.contains(o.path, o.content)))) continue;
       await this.practice.apply(o, o.lid, same);
     }
     // 체험 모드로 요리한 재료는 실전 모드가 다시 묶지 않게
-    const S = samples(this.T.lang);
     const cooked = list.flatMap((L) => L.steps.filter((s) => s.replay === 'ingest').map((s) => 'raw/' + S.RAW[s.stage - 1].name));
     const st = this.plugin.state;
     if (cooked.length) st.ingested = [...new Set([...(st.ingested || []), ...cooked])];
@@ -469,19 +832,30 @@ class Engine {
     return true;
   }
 
+  async contains(path, text) {
+    const f = this.app.vault.getAbstractFileByPath(path);
+    return !!f && !Array.isArray(f.children) && (await this.app.vault.read(f)).includes(String(text).trim());
+  }
+
   // 지금 레슨을 들은 걸로 치고(만들었어야 할 파일은 만들어 두고) 다음 레슨 첫 단계부터
   async skip() {
     this.stop();
     const p = this.progress;
-    const L = this.lesson(p.lessonId);
-    if (!L || !(await this.skipLessons([L]))) return;
-    const next = this.nextLesson(L.id);
-    if (!next) return this.plugin.progressChanged();
-    p.lessonId = next.id;
-    p.stepIndex = 0;
-    p.vars = {};
-    await this.plugin.save();
-    return this.run();
+    const L = this.lesson(p.lessonId) || ALL[0];
+    // 다시 보던 중이면 건너뛸 게 없다. 하던 자리로 돌아간다
+    if (p.finished.includes(L.id)) {
+      if (this.goBack()) return this.resume();
+      const up = this.nextUp();
+      return up ? this.start(up.id) : this.plugin.progressChanged();
+    }
+    if (!(await this.skipLessons([L]))) return this.plugin.notice(this.T.t('engine.skipCanceled'));
+    const next = this.nextUp();
+    if (!next) {
+      p.stepIndex = L.steps.length;
+      await this.plugin.save();
+      return this.plugin.progressChanged();
+    }
+    return this.start(next.id);
   }
 
   // 코스 하나를 통째로 들은 걸로 친다 (진행 지도의 "건너뛰기"). 다음 코스 첫 레슨에서 멈춘다
@@ -492,6 +866,7 @@ class Engine {
     if (!(await this.skipLessons(list))) return false;
     const next = ALL.find((l) => !p.finished.includes(l.id));
     if (next) p.lessonId = next.id;
+    p.back = null;
     p.stepIndex = 0;
     p.vars = {};
     await this.plugin.save();
@@ -502,8 +877,11 @@ class Engine {
   stop() {
     this.token++;
     this.running = false;
+    this.job = null;
     this.checks.cancelAll();
-    this.host.clearBubbles();
+    this.setTask(null);
+    // 말풍선뿐 아니라 떠 있던 카드도 치운다. 남겨 두면 다음 레슨 말풍선과 겹치고, 눌러도 아무 일이 없다
+    this.host.clearScreen();
     this.host.unpoint();
     // 기다리는 중에 멈추면(건너뛰기 · 다른 레슨 열기) 모래시계 같은 자세가 남지 않게
     this.host.clearProps();
@@ -512,26 +890,69 @@ class Engine {
     this.plugin.progressChanged();
   }
 
-  async run() {
+  // 사용자가 멈췄다
+  async pause() {
+    const job = this.job; // 수업이 아닌 일(복습 퀴즈 · 요리)은 이어 할 자리가 없다
+    this.stop();
+    await this.plugin.save();
+    if (!job) this.plugin.notice(this.T.t('engine.paused'));
+  }
+
+  // 지금 할 일 (고양이 머리 위 칸 + 진행 지도)
+  setTask(t) {
+    this.task = t;
+    this.host.task(t);
+    this.plugin.taskChanged();
+  }
+
+  // 레슨이 아닌 일 하나 (복습 퀴즈 · 내 위키 요리). 수업 중이었으면 자리를 두고 멈춘다
+  async runJob(name, fn) {
+    this.stop();
+    const tok = this.token;
+    const live = () => tok === this.token;
+    this.running = true;
+    this.job = name;
+    this.plugin.yieldVaultPet(true);
+    this.plugin.progressChanged();
+    try {
+      return await fn(live);
+    } catch (e) {
+      this.failed(name, e);
+    } finally {
+      if (live()) this.stop();
+      this.plugin.saveSoon();
+    }
+  }
+
+  failed(where, e) {
+    console.error('[LLM Wiki Tutor]', where, e);
+    this.plugin.notice(this.T.t('engine.error', { why: (e && e.message) || String(e) }), 8000);
+  }
+
+  // back: 이어 하기로 들어왔을 때의 레슨 (화면을 되살리고 인사부터)
+  async run(back) {
     if (this.running) return;
     const tok = ++this.token;
     this.running = true;
     const live = () => tok === this.token;
     this.plugin.yieldVaultPet(true);
     this.plugin.progressChanged();
+    let broke = false;
     try {
+      if (back) await this.restore(back, this.progress.stepIndex, live);
       while (live()) {
         const p = this.progress;
         const L = this.lesson(p.lessonId);
         if (!L) break;
         if (p.stepIndex >= L.steps.length) {
-          const r = await this.finish(L);
+          const r = await this.finish(L, live);
           if (!live() || r === 'stop') break;
           continue;
         }
         // 레슨 머리말: 이번 레슨에서 뭘 배우는지 (한 번만)
         if (p.stepIndex === 0 && L.intro && !p.vars.introShown) {
           p.vars.introShown = true;
+          p.vars.bigVault = this.app.vault.getMarkdownFiles().filter((f) => !this.practice.inside(f.path)).length > 30;
           // 레슨을 처음부터 열면 필기 노트도 빈 장부터
           if (this.plugin.notes) this.plugin.notes.open(L.id);
           this.host.clearProps();
@@ -550,9 +971,11 @@ class Engine {
         this.plugin.progressChanged();
       }
     } catch (e) {
-      console.error('[LLM Wiki Tutor] lesson', e);
+      broke = true;
+      this.failed('lesson', e);
     } finally {
       if (live()) {
+        if (broke) this.stop();
         this.running = false;
         this.plugin.yieldVaultPet(false);
         this.plugin.progressChanged();
@@ -560,45 +983,100 @@ class Engine {
     }
   }
 
-  // 레슨이 끝났다. 다음 레슨으로 갈지 묻는다
-  async finish(L) {
+  // 레슨이 끝났다. 배운 것을 한 장으로 되짚고 다음으로 갈지 묻는다. 다시 보던 레슨이면 하던 자리로 돌아간다
+  async finish(L, live) {
     const p = this.progress;
+    const T = this.T;
+    const again = p.finished.includes(L.id) && (!!p.back || this.allDone());
     if (!p.finished.includes(L.id)) p.finished.push(L.id);
-    const next = this.nextLesson(L.id);
     await this.plugin.save();
+    this.plugin.progressChanged();
+    const next = p.back ? this.lesson(p.back.lessonId) : this.nextUp();
+    const recap = this.recap(L);
+    const go = again && next ? T.t('engine.backTo', { title: this.text(next.title) }) : next ? T.t('engine.nextBtn', { title: this.text(next.title), min: next.minutes }) : T.t('engine.finishOk');
+    let i = 0;
+    if (recap.length) {
+      for (;;) {
+        this.host.clearBubbles();
+        const body = recap.map((l) => `• ${l}`).join('\n');
+        i = await this.host.card(T.t('engine.recapTitle', { title: this.text(L.title) }), body, next ? [go, T.t('notes.save'), T.t('engine.later')] : [go, T.t('notes.save')]);
+        if (!live()) return 'stop';
+        if (i !== 1) break;
+        await this.plugin.notes.saveToVault(L.id);
+      }
+    } else if (next) {
+      i = await this.host.ask(T.t('engine.next', { title: this.text(next.title), min: next.minutes }), [T.t('engine.goOn'), T.t('engine.later')]);
+      if (!live()) return 'stop';
+    }
     if (!next) {
-      await this.host.say(this.T.t('engine.allDone'), { kind: 'cheer' });
+      if (!again) await this.host.say(T.t('engine.allDone'), { kind: 'cheer' });
       return 'stop';
     }
-    const i = await this.host.ask(this.T.t('engine.next', { title: this.text(next.title), min: next.minutes }), [this.T.t('engine.goOn'), this.T.t('engine.later')]);
-    p.lessonId = next.id;
-    p.stepIndex = 0;
-    p.vars = {};
+    const resumeAt = p.back;
+    if (!this.goBack()) Object.assign(p, { lessonId: next.id, stepIndex: 0, vars: {} });
     await this.plugin.save();
     if (i !== 0) {
-      await this.host.say(this.T.t('engine.laterOk'), { ms: 4000 });
+      await this.host.say(T.t('engine.laterOk'));
       return 'stop';
     }
+    if (resumeAt) {
+      p.stepIndex = p.stepIndex < next.steps.length ? this.rewind(next, p.stepIndex) : p.stepIndex;
+      if (p.stepIndex > 0) await this.restore(next, p.stepIndex, live);
+    }
     return 'go';
+  }
+
+  // 레슨 필기에서 되짚을 줄 (소제목 빼고 여섯 줄까지)
+  recap(L) {
+    return this.plugin.notes
+      .all(L.id)
+      .filter((t) => !t.startsWith('## '))
+      .map((t) => t.replace(/^\d+[.)] /, '').replace(' — ', ': '))
+      .slice(0, 6);
+  }
+
+  /* ── 복습 퀴즈 ── */
+
+  dueQuizzes() {
+    return review.due(this.progress.quiz, ALL);
+  }
+
+  // 배운 지 하루 · 사흘 · 일주일… 지난 문제를 다시 묻는다. 틀리면 곧 다시 나온다
+  async reviewQuiz() {
+    const due = this.dueQuizzes().slice(0, 5);
+    if (!due.length) return this.plugin.notice(this.T.t('quiz.none'));
+    return this.runJob('quiz', async (live) => {
+      const missed = [];
+      for (const { L, quiz } of due) {
+        const ok = await this.runQuiz(quiz, L, live);
+        if (!live()) return;
+        if (!ok) missed.push(L);
+        this.plugin.progressChanged();
+      }
+      const T = this.T;
+      const text = T.t('quiz.result', { n: due.length, ok: due.length - missed.length }) + (missed.length ? '||' + T.t('quiz.again', { list: missed.map((l) => `${l.id} ${this.text(l.title)}`).join(', ') }) : '');
+      await this.host.say(text, { kind: missed.length ? 'lesson' : 'cheer' });
+    });
   }
 
   /* ── 단계 하나 ── */
 
   async runStep(step, L, live) {
     const h = this.host;
+    if (step.skipIf && this.progress.vars[step.skipIf]) return;
     // 필기 노트: 이 단계를 설명하기 시작할 때 핵심 한 줄을 적는다 (말풍선과 같은 속도로 써진다)
     if (step.note && this.plugin.notes) for (const n of [].concat(step.note)) this.plugin.notes.write(L.id, this.text(n));
     if (step.say !== undefined) {
       const choices = step.choices ? step.choices.map((c) => this.text(c)) : undefined;
       const r = await h.say(this.text(step.say), { choices, ms: step.ms, kind: step.kind, title: step.title ? this.text(step.title) : undefined, figure: this.figure(step.figure) });
-      if (step.as) this.progress.vars[step.as] = r;
+      if (step.as && live()) this.progress.vars[step.as] = r;
       return;
     }
     if (step.card) {
       const c = step.card;
       h.clearBubbles(); // 카드 위에 직전 말풍선이 남지 않게
       const r = await h.card(this.text(c.title), this.text(c.body), (c.buttons || []).map((b) => this.text(b)), this.figure(c.figure));
-      if (step.as) this.progress.vars[step.as] = r;
+      if (step.as && live()) this.progress.vars[step.as] = r;
       return;
     }
     // 궁금한 점 코너: 질문 버튼 n개 + 넘어가기. 하나 보고 나면 다시 목록으로
@@ -628,12 +1106,11 @@ class Engine {
     }
     if (step.do) return this.runDo(step);
     if (step.write || step.writes) {
-      const ok = await this.runWrite(step, L);
+      const ok = await this.runWrite(step, L, live);
       return ok ? undefined : 'stop';
     }
     if (step.open) {
-      const f = this.app.vault.getAbstractFileByPath(this.path(step.open));
-      if (f && !Array.isArray(f.children)) await this.app.workspace.getLeaf(false).openFile(f, { active: true });
+      await this.openNote(this.path(step.open));
       this.checks.feed();
       return;
     }
@@ -644,17 +1121,29 @@ class Engine {
       // 어디를 눌러서 가는지 먼저 보여 준다 (혼자 쓸 때 알 수 있게): via 자리를 가리키고 한마디 한 뒤 실행
       if (step.via) {
         const ok = await h.point(this.anchor(step.via), step.viaLabel ? this.text(step.viaLabel) : '');
-        if (step.viaSay) await h.say(this.text(step.viaSay), { ms: step.viaMs || 5000 });
+        if (step.viaSay) await h.say(this.text(step.viaSay));
         else if (ok) await sleep(2500);
         h.unpoint();
         if (!live()) return 'stop';
       }
-      this.app.commands.executeCommandById(step.command);
+      if (step.command === 'graph:open') await this.openGraph();
+      else this.app.commands.executeCommandById(step.command);
       await sleep(step.ms || 600);
       this.checks.feed();
       return;
     }
-    if (step.quiz) return this.runQuiz(step.quiz);
+    if (step.quiz) {
+      await this.runQuiz(step.quiz, L, live);
+      return;
+    }
+    // 써 본 사람: 이 코스를 들은 걸로 치고 다음 코스로. skipCourse 가 이 수업을 멈추므로 밖에서 이어 돌린다
+    if (step.skipCourse) {
+      setTimeout(async () => {
+        await this.skipCourse(step.skipCourse);
+        this.resume();
+      }, 0);
+      return 'stop';
+    }
     if (step.showInFolder) {
       const f = this.app.vault.getAbstractFileByPath(this.path(step.showInFolder));
       if (f) {
@@ -713,27 +1202,36 @@ class Engine {
     }
   }
 
+  // 확인 창. 닫거나 취소하면 다시 볼지 한 번 더 묻는다 (Esc 를 잘못 눌러 수업이 멈추지 않게)
+  async confirm(items, live = () => true) {
+    const T = this.T;
+    for (;;) {
+      if (!items.length || (await this.plugin.confirmWrites(items))) return true;
+      if (!live()) return false;
+      const i = await this.host.ask(T.t('engine.declinedAsk'), [T.t('engine.showAgain'), T.t('engine.later')]);
+      if (!live()) return false;
+      if (i === 0) continue;
+      await this.host.say(T.t('engine.laterOk'));
+      return false;
+    }
+  }
+
   // 쓰기 (하나 또는 여럿). preview 가 false 가 아니면 승인 모달을 먼저 띄운다. 거절하면 false
-  async runWrite(step, L) {
+  async runWrite(step, L, live) {
     const list = step.writes || [step.write];
-    const text = (o) => this.text(o);
+    const text = (o) => this.content(o);
     if (step.preview !== false) {
       // 이미 있는 것은 미리보기에서 뺀다 (다시 돌릴 때 같은 걸 또 묻지 않게)
       const fresh = list.filter((w) => !this.app.vault.getAbstractFileByPath(this.path(w.path)));
-      if (fresh.length) {
-        const ok = await this.plugin.confirmWrites(fresh.map((w) => this.practice.describe(w, text)));
-        if (!ok) {
-          await this.host.say(this.T.t('engine.declined'), { ms: 4000 });
-          return false;
-        }
-      }
+      if (!(await this.confirm(fresh.map((w) => this.practice.describe(w, text)), live))) return false;
     }
     for (const w of list) await this.practice.apply(w, L.id, text);
     this.checks.feed();
     return true;
   }
 
-  // 사용자가 할 때까지 기다린다. 30초 막히면 힌트(가리키기 + 말), 다시 30초면 "대신 해 줄까?"
+  // 사용자가 할 때까지 기다린다. "지금 할 일" 칸을 띄워 두고(힌트 · 대신 해 줘를 언제든 누를 수 있다),
+  // 30초 손을 놓고 있으면 힌트, 또 30초면 "대신 해 줄까?"
   async runWait(step, L, live) {
     const args = {};
     // '$now' 는 기다리기 시작한 시각, '$이름' 은 vars[이름] (예: '$ingestAt' = 실전 ingest 를 시작한 시각)
@@ -742,56 +1240,100 @@ class Engine {
       const s = typeof v === 'string' && v.startsWith('$') ? special(v) : null;
       args[k] = s != null ? s : typeof v === 'string' || (v && typeof v === 'object') ? this.path(v) : v;
     }
-    const w = this.checks.wait(step.waitFor, args);
     const h = this.host;
     const T = this.T;
-    let result = null;
+    // 이미 해 둔 일이면 기다리지 않는다. 다시 보는 중이면 왜 넘어가는지 말해 준다
+    if (await this.checks.test(step.waitFor, args)) {
+      if (step.task && live()) await h.say(T.t('engine.already', { task: this.text(step.task) }));
+      return live() ? undefined : 'stop';
+    }
+    if (!live()) return 'stop';
+    const task = step.task ? { text: this.text(step.task), hint: !!step.hint, help: step.fallback ? (step.helpLabel ? this.text(step.helpLabel) : T.t('task.help')) : '' } : null;
+    const w = this.checks.wait(step.waitFor, args, ([have, need]) => task && live() && this.setTask({ ...task, have, need }));
+    if (task) this.setTask(task);
+    const since = Date.now();
+    // 손을 놓은 지 ms 가 지나거나(time) 할 일 칸의 버튼을 누를 때까지(hint · help)
+    const nudge = (ms) =>
+      new Promise((res) => {
+        const from = Date.now();
+        const timer = setInterval(() => {
+          if (w.done || !live()) finish(null);
+          else if (Date.now() - Math.max(from, since, this.checks.activeAt) >= ms) finish('time');
+        }, 500);
+        const finish = (k) => {
+          clearInterval(timer);
+          h.onTask = null;
+          res(k);
+        };
+        h.onTask = finish;
+      });
     const nag = async () => {
-      let hinted = false;
+      let hinted = !step.hint;
+      let asked = !step.fallback;
       for (;;) {
-        await sleep(hinted ? ASK_MS : HINT_MS);
+        const k = await nudge(!hinted ? HINT_MS : !asked ? ASK_MS : Infinity);
         if (w.done || !live()) return null;
-        if (!hinted) {
+        if (k === 'help' && step.fallback) return 'fallback';
+        if (k === 'hint' || !hinted) {
           hinted = true;
-          if (step.hint) {
-            if (step.hint.anchor) await h.point(this.anchor(step.hint.anchor), step.hint.label ? this.text(step.hint.label) : '');
-            if (w.done || !live()) return null;
-            if (step.hint.say) await h.say(this.text(step.hint.say));
-            h.unpoint();
-          }
+          if (!step.hint) continue;
+          if (step.hint.anchor) await h.point(this.anchor(step.hint.anchor), step.hint.label ? this.text(step.hint.label) : '');
+          if (w.done || !live()) return null;
+          if (step.hint.say) await h.say(this.text(step.hint.say));
+          h.unpoint();
           continue;
         }
-        if (!step.fallback) continue;
-        const i = await h.ask(T.t('engine.hintDoIt'), [T.t('engine.yesDoIt'), T.t('engine.illDoIt')]);
+        asked = true;
+        const i = await h.ask(step.helpAsk ? this.text(step.helpAsk) : T.t('engine.hintDoIt'), [step.helpLabel ? this.text(step.helpLabel) : T.t('engine.yesDoIt'), T.t('engine.illDoIt')]);
         if (w.done || !live()) return null;
         if (i === 0) return 'fallback';
       }
     };
-    result = await Promise.race([w.promise.then(() => 'ok'), nag()]);
+    const result = await Promise.race([w.promise.then(() => 'ok'), nag()]);
     w.cancel();
-    h.unpoint();
     if (!live()) return 'stop';
+    h.onTask = null;
+    h.unpoint();
+    this.setTask(null);
+    h.clearBubbles();
     if (result === 'fallback') {
       const r = await this.runStep(step.fallback, L, live);
       if (r === 'stop') return 'stop';
-    } else h.clearBubbles();
+      if (r === 'wait') return this.runWait(step, L, live); // 도움만 주고 계속 기다린다
+    } else if (task) h.act('happy');
   }
 
-  // 1문항 퀴즈. 질문 앞에 "Q." 를 붙인다. 틀리면 wrong 을 말하고 한 번 더 (두 번 틀리면 답을 알려 주고 넘어간다)
-  async runQuiz(q) {
+  // 1문항 퀴즈. 질문 앞에 "Q." 를 붙인다. 틀리면 wrong 을 말하고 한 번 더 (두 번 틀리면 답을 알려 주고 넘어간다).
+  // 답 자리는 매번 섞는다. 레슨 데이터엔 정답이 늘 앞에 있어서, 섞지 않으면 읽지 않고 첫 버튼만 눌러도 다 맞는다.
+  // 한 번에 맞혔는지를 복습 상자에 적는다
+  async runQuiz(q, L, live) {
     const h = this.host;
-    const choices = q.choices.map((c) => this.text(c));
+    const order = q.choices.map((_, i) => i);
+    for (let i = order.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [order[i], order[j]] = [order[j], order[i]];
+    }
+    const choices = order.map((i) => this.text(q.choices[i]));
+    const save = (ok) => {
+      this.progress.quiz[L.id] = review.next(this.progress.quiz[L.id], ok, localDay);
+      this.plugin.saveSoon();
+    };
     for (let tries = 0; tries < 2; tries++) {
-      const i = await h.ask(`Q. ${this.text(q.q)}`, choices);
-      if (i === q.answer) {
+      const i = await h.ask(`Q. ${this.text(q.q)}`, choices, { kind: 'quiz' });
+      if (!live()) return false;
+      if (tries === 0) save(order[i] === q.answer);
+      if (order[i] === q.answer) {
         h.act('happy');
         await h.say(this.text(q.fb), { kind: 'cheer' });
-        return;
+        return tries === 0;
       }
       h.act('ttilt');
       if (tries === 0 && q.wrong) await h.say(this.text(q.wrong));
+      if (!live()) return false;
     }
-    await h.say(this.T.t('engine.answerWas', { a: choices[q.answer] }) + ' ' + this.text(q.fb));
+    // 두 번 다 틀렸으면 "맞아."는 떼고 까닭만 말한다
+    await h.say(this.T.t('engine.answerWas', { a: this.text(q.choices[q.answer]) }) + ' ' + this.text(q.fb).replace(/^(맞아\.|Right\.|对。)\s*/, ''));
+    return false;
   }
 }
 
@@ -801,18 +1343,15 @@ module.exports = { Engine, HINT_MS, ASK_MS };
 
 __defs["core/habit"] = function (module, exports, require) {
 // 졸업 후 습관 코치. B8 을 마친 뒤에만 일한다.
-//  - ingest 요일에 옵시디언을 열면 하루 한 번: "오늘 ingest 날이야. raw 에 새 재료 n개." → 프롬프트 복사 / 다음에
-//  - raw/ 아래에 오늘 뭔가 생기거나 바뀌면 '세 줄 적음'으로 친다. 저녁(20시 뒤)까지 없으면 하루 한 번: "세 줄만 적을래?" → 적을게 / 다음에
+//  - ingest 요일에 옵시디언을 열면 하루 한 번: "오늘 ingest 날이야. raw 에 새 재료 n개." → 지금 요리 / 다음에 (새 재료가 없으면 말하지 않는다)
+//  - raw/ 아래에 오늘 글이 적히면 '세 줄 적음'으로 친다. 저녁(20시 뒤)까지 없으면 하루 한 번: "세 줄만 적을래?" → 적을게 / 다음에
 //  - 하루에 말 거는 횟수는 2회까지. 설정에서 끌 수 있다
 'use strict';
-const clipboard = require('./clipboard');
+const { localDay } = require('./day');
+const { freshRaws, isGuide } = require('./raws');
+const { writtenLines } = require('./written');
 
 const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
-const today = () => new Date().toISOString().slice(0, 10);
-const localDay = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-};
 
 class Habit {
   constructor(plugin) {
@@ -822,18 +1361,22 @@ class Habit {
 
   get state() {
     const st = this.plugin.state;
-    if (!st.habit) st.habit = { lastThreeLines: null, lastIngest: null, nags: {}, ingestDay: 'fri' };
+    if (!st.habit) st.habit = { lastThreeLines: null, lastIngest: null, nags: {} };
     st.habit.nags = st.habit.nags || {};
     return st.habit;
   }
 
   graduated() {
     const p = this.plugin.state.progress;
-    return !!(p && p.finished && p.finished.includes('B8'));
+    return !!(p && p.finished && p.finished.includes('B8')) || !!this.plugin.state.graduated;
   }
 
   enabled() {
     return this.plugin.settings.habitCoach !== false && this.graduated();
+  }
+
+  wroteToday() {
+    return this.state.lastThreeLines === localDay();
   }
 
   // 오늘 몇 번 말 걸었나
@@ -849,88 +1392,66 @@ class Habit {
     this.plugin.saveSoon();
   }
 
-  // raw/ 에 오늘 손댄 게 있나
-  onVaultChange(file) {
-    if (!file || !file.path) return;
-    const raw = this.plugin.practice.resolve('practice:raw');
-    if (!file.path.startsWith(raw + '/')) return;
+  // raw/ 의 노트가 생기거나 바뀌었다. 글이 적혀 있으면 오늘 치 세 줄을 한 걸로 (노트를 열어 보거나 지운 것은 부르지 않는다 — main.js)
+  async onRawChange(file) {
+    if (!file || !file.stat || file.extension !== 'md' || isGuide(file.name) || this.wroteToday()) return;
+    if (!file.path.startsWith(this.plugin.practice.resolve('practice:raw') + '/')) return;
+    if (!writtenLines(await this.app.vault.cachedRead(file)).length) return;
     this.state.lastThreeLines = localDay();
+    this.plugin.saveSoon();
+    this.plugin.wikiChanged();
+  }
+
+  // 요리를 마쳤다 (어느 길로든)
+  cooked() {
+    this.state.lastIngest = localDay();
     this.plugin.saveSoon();
   }
 
   // 1분마다 (plugin 의 interval)
   async tick(force) {
     if (!force && !this.enabled()) return;
-    if (this.plugin.engine.running) return;
+    const { engine, host, stage } = this.plugin;
+    if (engine.running || !stage || !stage.visible()) return;
     const T = this.plugin.T;
-    const h = this.plugin.host;
     const d = localDay();
     const n = this.state.nags;
     const day = DAYS[new Date().getDay()];
-    const ingestDay = this.plugin.settings.ingestDay || this.state.ingestDay || 'fri';
     // ingest 날
-    if ((force === 'ingest' || day === ingestDay) && !n[`${d}:ingest`] && this.state.lastIngest !== d && this.nagsToday() < 2) {
-      this.mark('ingest');
-      const fresh = await this.freshCount();
-      const i = await h.ask(T.t('habit.ingestDay', { n: fresh }), [T.t('real.copyPrompt'), T.t('engine.later')]);
-      if (i === 0) {
-        await this.copyIngestPrompt();
-        this.state.lastIngest = d;
-        this.plugin.saveSoon();
+    if ((force === 'ingest' || day === (this.plugin.settings.ingestDay || 'fri')) && !n[`${d}:ingest`] && this.state.lastIngest !== d && this.nagsToday() < 2) {
+      const fresh = (await freshRaws(this.plugin)).length;
+      if (fresh) {
+        this.mark('ingest');
+        const i = await host.ask(T.t('habit.ingestDay', { n: fresh }), [T.t('habit.cook'), T.t('engine.later')]);
+        if (i === 0) await this.plugin.cook();
+        return;
       }
-      return;
     }
     // 저녁까지 세 줄이 없다
-    const hour = new Date().getHours();
-    if ((force === 'lines' || hour >= 20) && this.state.lastThreeLines !== d && !n[`${d}:lines`] && this.nagsToday() < 2) {
+    if ((force === 'lines' || new Date().getHours() >= 20) && !this.wroteToday() && !n[`${d}:lines`] && this.nagsToday() < 2) {
       this.mark('lines');
-      const i = await h.ask(T.t('habit.threeLines'), [T.t('habit.write'), T.t('engine.later')]);
+      const i = await host.ask(T.t('habit.threeLines'), [T.t('habit.write'), T.t('engine.later')]);
       if (i === 0) await this.openToday();
-    }
-  }
-
-  async freshCount() {
-    const { freshRaws } = require('./realmode');
-    try {
-      return (await freshRaws(this.plugin.engine)).length;
-    } catch {
-      return 0;
-    }
-  }
-
-  async copyIngestPrompt() {
-    const T = this.plugin.T;
-    const E = this.plugin.engine;
-    const mode = (E.progress.vars && E.progress.vars.mode) || 'paste';
-    let text;
-    if (mode === 'folder') text = T.t('real.ingestPrompt', { root: this.plugin.practice.root() });
-    else {
-      const { freshRaws } = require('./realmode');
-      const read = async (rel) => {
-        const f = this.app.vault.getAbstractFileByPath(E.path('practice:' + rel));
-        return f && !Array.isArray(f.children) ? this.app.vault.cachedRead(f) : '';
-      };
-      text = clipboard.build('ingest', { lang: T.lang, agents: await read('AGENTS.md'), index: await read('wiki/index.md'), raws: await freshRaws(E) });
-    }
-    try {
-      await navigator.clipboard.writeText(text);
-      this.plugin.notice(T.t('real.copied'));
-    } catch {
-      this.plugin.notice(T.t('real.copyFailed'));
     }
   }
 
   // raw/오늘날짜.md 를 만들어 연다
   async openToday() {
-    const E = this.plugin.engine;
     const path = `practice:raw/${localDay()}.md`;
-    await this.plugin.practice.apply({ op: 'note', path, content: { ko: '- \n', en: '- \n' }, open: true }, 'habit', (o) => E.text(o));
-    this.plugin.host.mood('wait');
-    setTimeout(() => this.plugin.host.mood('idle'), 60_000);
+    await this.plugin.practice.apply({ op: 'note', path, content: '- \n' }, 'habit', (x) => x);
+    if (this.plugin.state.snapshots) delete this.plugin.state.snapshots.habit; // 되돌릴 일이 없는 쓰기다
+    await this.plugin.engine.openNote(this.plugin.practice.resolve(path));
+    // 바로 쓸 수 있게 커서를 맨 끝 목록 점 뒤에 둔다
+    const ed = this.app.workspace.activeEditor && this.app.workspace.activeEditor.editor;
+    if (!ed) return;
+    let line = ed.lastLine();
+    while (line > 0 && !ed.getLine(line)) line--;
+    ed.setCursor({ line, ch: ed.getLine(line).length });
+    ed.focus();
   }
 }
 
-module.exports = { Habit, DAYS, today };
+module.exports = { Habit, DAYS };
 
 };
 
@@ -967,7 +1488,19 @@ const NOTE_TODAY_ROW = { ko: 'file:practice:오늘 알게 된 것.md', en: 'file
 const NOTE_PAD = { ko: 'practice:연습장.md', en: 'practice:Scratchpad.md', zh: 'practice:练习本.md' };
 const NOTE_A = { ko: 'practice:고양이.md', en: 'practice:Cat.md', zh: 'practice:猫.md' };
 const NOTE_B = { ko: 'practice:츄르.md', en: 'practice:Churu.md', zh: 'practice:猫条.md' };
-const GRAPH_RIBBON = { ko: 'ribbon:그래프 뷰 열기', en: 'ribbon:Open graph view', zh: 'ribbon:查看关系图谱' };
+// 옵시디언 화면 언어는 수업 언어와 다를 수 있어서 이름을 다 적는다 (plugin/anchors.js 가 있는 것을 고른다)
+const GRAPH_RIBBON = 'ribbon:그래프 뷰 열기|Open graph view|查看关系图谱';
+// 원래 노트가 많은 볼트에서는 그래프 뷰가 빽빽하다 (vars.bigVault 는 엔진이 레슨을 시작할 때 정한다)
+const BIG_VAULT = {
+  if: 'bigVault',
+  eq: true,
+  then: [
+    {
+      say: { ko: '노트가 많아서 점이 빽빽하지? 연습 폴더만 볼 수도 있어.||그래프 뷰 오른쪽 위의 톱니바퀴를 누르고, **필터** 칸의 검색창에 `path:"{root}"` 라고 쓰면 돼. 지우면 다시 전부 보여.' },
+    },
+  ],
+  else: [],
+};
 // 옵시디언 화면 둘러보기에서 가리키는 자리
 // 넓은 칸은 host.markerFor 가 깜빡이는 테두리 상자로 감싼다
 const EXPLORER = 'sel:.workspace-leaf-content[data-type="file-explorer"]';
@@ -987,21 +1520,28 @@ const A0 = {
     { do: 'mood', mood: 'idle' },
     { say: { ko: '안녕! 나는 이 수업을 맡은 고양이야.||이름은 아직 없어. 같이 하다가 좋은 이름이 떠오르면 지어 줘.' } },
     {
-      say: { ko: '"AI 가 알아서 정리해 주는 위키" 얘기 듣고 왔지?' },
-      choices: [{ ko: '응, SNS 에서 봤어' }, { ko: '그냥 궁금해서' }],
-      as: 'sawSB',
-    },
-    {
-      if: 'sawSB',
-      eq: 0,
-      then: [{ say: { ko: '나도 그거 보고 해 보고 싶었는데, 막상 어디서부터 해야 할지 모르겠더라.||그래서 처음부터 하나씩 같이 해 보려고.' } }],
-      else: [{ say: { ko: '궁금해서 왔으면 충분해.||처음부터 하나씩 같이 해 보자.' } }],
+      say: {
+        ko: '말풍선 보는 법부터 알려 줄게.||내 말은 네가 넘기기 전까지 그대로 있어. 다 읽었으면 말풍선을 한 번 누르면 다음 말로 넘어가.||지나간 말을 다시 보고 싶으면 왼쪽 아래 "← 이전"을 누르면 돼. 지금 한번 눌러 봐도 좋아.||직접 해 볼 게 있으면 내 머리 위에 **"지금 할 일"** 칸이 떠. 막히면 거기서 힌트를 보거나 "대신 해 줘"를 누르면 돼.',
+      },
     },
     { say: { ko: '수업은 두 부분이야.||앞부분(A)은 옵시디언 기본 사용법이고, 뒷부분(B)은 AI 가 정리해 주는 위키를 실제로 만들어 보는 거야. 레슨 하나는 5분 안팎이야.' } },
     {
-      say: {
-        ko: '말풍선 보는 법부터 알려 줄게.||내 말은 네가 넘기기 전까지 그대로 있어. 다 읽었으면 말풍선을 한 번 누르면 다음 말로 넘어가.||지나간 말을 다시 보고 싶으면 왼쪽 아래 "← 이전"을 누르면 돼. 지금 한번 눌러 봐도 좋아.',
-      },
+      say: { ko: '옵시디언은 써 본 적 있어?' },
+      choices: [{ ko: '처음이야' }, { ko: '써 봤어' }],
+      as: 'usedObsidian',
+    },
+    {
+      if: 'usedObsidian',
+      eq: 1,
+      then: [
+        {
+          say: { ko: '그럼 앞부분(A)은 건너뛰어도 돼. 노트, 마크다운, 링크, 그래프 뷰를 다루는 부분이야.||건너뛰면 뒷부분에서 쓸 연습 노트 몇 개만 내가 만들어 둘게. 바로 위키 만들기로 갈까?' },
+          choices: [{ ko: '위키로 바로 갈래' }, { ko: '기초부터 볼래' }],
+          as: 'skipBasics',
+        },
+        { if: 'skipBasics', eq: 0, then: [{ skipCourse: 'A' }], else: [] },
+      ],
+      else: [{ say: { ko: '괜찮아. 처음부터 하나씩 같이 해 보자.' } }],
     },
     { say: { ko: '이제 옵시디언 화면을 같이 둘러보자. 처음엔 세 군데만 알면 돼. 하나씩 깜빡이는 테두리로 짚어 줄게.' } },
     { command: 'file-explorer:open', ms: 600 },
@@ -1033,7 +1573,7 @@ const A0 = {
     },
     { say: { ko: '이제 연습할 폴더를 만들자.||볼트 안에 폴더를 하나 새로 만들고, 수업에서 하는 건 전부 그 안에서만 해. 네가 원래 갖고 있던 노트는 건드리지 않아.' } },
     {
-      say: { ko: '"{root}" 라는 폴더를 만들어도 될까?' },
+      say: { ko: '이제 "{root}" 폴더를 만들어도 될까?' },
       choices: [{ ko: '응, 만들어' }, { ko: '잠깐만' }],
       as: 'okFolder',
     },
@@ -1119,7 +1659,7 @@ const A1 = {
         body: {
           ko: 'AI 가 관리해 주는 개인 위키를 **LLM Wiki** 라고 해. LLM 은 ChatGPT 나 클로드 같은 AI 를 가리키는 말이야. 2026년 4월에 AI 연구자 **안드레 카파시(Andrej Karpathy)**가 이 방법을 글로 소개하면서 널리 알려졌어.\n\n카파시 글의 핵심은 **정리한 결과가 쌓인다**는 거야. AI 가 질문에 답하고 끝나는 게 아니라, 정리한 내용을 위키에 노트로 남기고 새 글이 들어올 때마다 고쳐 나가. 사람이 하다 지치던 관리를 AI 가 맡는 거지.\n\n여기에 이 수업이 하나 덧붙이고 싶은 게 있어. 위키가 쓸모 있으려면 **AI 가 읽을 거리**가 있어야 해. 사용자가 평소에 어떤 식으로 일하는지, 어떤 일을 왜 그렇게 정했는지 같은 **사용자의 일과 맥락에 대한 기록**이 쌓여야 AI 가 사용자에게 맞는 답을 줄 수 있어. AI 답이 뻔하게 느껴지는 건 대개 읽을 기록이 없어서야.',
         },
-        figure: { kind: 'roles', labels: { ko: ['사용자', '글을 넣고, 읽는다', 'AI', '분류 · 연결 · 요약'] } },
+        figure: { kind: 'roles', labels: { ko: ['사용자', '재료 고르기 · 질문하기', 'AI', '분류 · 연결 · 요약'] } },
         buttons: [{ ko: '알았어' }],
       },
     },
@@ -1171,6 +1711,7 @@ const A1 = {
     {
       waitFor: 'linesWritten',
       args: { path: NOTE_TODAY, min: 3 },
+      task: { ko: '"오늘 알게 된 것" 노트에 세 줄 적기' },
       hint: { anchor: 'editor', say: { ko: '가운데 노트를 클릭하고 한 줄에 하나씩 적으면 돼. 세 줄이 되면 내가 알아챌게.' } },
       fallback: {
         write: {
@@ -1209,7 +1750,7 @@ const A2 = {
   minutes: 5,
   title: { ko: '옵시디언 노트는 그냥 파일이다' },
   intro: {
-    ko: '이번 시간엔 옵시디언이 어떤 앱인지 알아보고, 아까 쓴 노트가 네 컴퓨터에 진짜 파일로 저장돼 있는지 윈도우 폴더 창에서 직접 확인해 볼 거야.',
+    ko: '이번 시간엔 옵시디언이 어떤 앱인지 알아보고, 아까 쓴 노트가 네 컴퓨터에 진짜 파일로 저장돼 있는지 {folderWindow}에서 직접 확인해 볼 거야.',
   },
   steps: [
     { say: { ko: '옵시디언이 어떤 앱인지부터 말해 줄게.||옵시디언은 컴퓨터에 있는 폴더 하나를 열어서, 그 안의 글 파일을 보기 좋게 보여 주고 고칠 수 있게 해 주는 앱이야.' } },
@@ -1222,7 +1763,7 @@ const A2 = {
         buttons: [{ ko: '정말?' }],
       },
     },
-    { say: { ko: '직접 확인해 보자. 아까 쓴 "오늘 알게 된 것" 노트를 윈도우 폴더 창에서 열어 볼게.' } },
+    { say: { ko: '직접 확인해 보자. 아까 쓴 "오늘 알게 된 것" 노트를 {folderWindow}에서 열어 볼게.' } },
     { do: 'point', anchor: NOTE_TODAY_ROW, label: { ko: '오늘 알게 된 것' } },
     {
       say: {
@@ -1234,7 +1775,7 @@ const A2 = {
     { do: 'mood', mood: 'wait' },
     {
       say: {
-        ko: '윈도우 폴더 창이 하나 떴지? 그 안에 "오늘 알게 된 것.md" 파일이 있을 거야.||그 파일이 방금 네가 옵시디언에서 쓴 노트야. 확인했으면 옵시디언으로 돌아와서 눌러 줘.',
+        ko: '{folderWindow}이 하나 떴지? 그 안에 "오늘 알게 된 것.md" 파일이 있을 거야.||그 파일이 방금 네가 옵시디언에서 쓴 노트야. 확인했으면 옵시디언으로 돌아와서 눌러 줘.',
       },
       choices: [{ ko: '봤어' }, { ko: '창이 안 떴어' }],
       as: 'sawFile',
@@ -1253,7 +1794,7 @@ const A2 = {
         choices: [{ ko: '컴퓨터 폴더 안의 파일 하나' }, { ko: '옵시디언 서버에 올라간 글' }],
         answer: 0,
         fb: { ko: '맞아. 그래서 사용자 것이고, AI 도 읽을 수 있어.' },
-        wrong: { ko: '옵시디언엔 서버가 없어. 방금 윈도우 폴더 창에서 파일을 봤잖아. 다시 골라 봐.' },
+        wrong: { ko: '옵시디언엔 서버가 없어. 방금 {folderWindow}에서 파일을 봤잖아. 다시 골라 봐.' },
       },
     },
     { done: true },
@@ -1289,6 +1830,7 @@ const A3 = {
     {
       waitFor: 'fileHasText',
       args: { path: NOTE_PAD, pattern: '^#+ \\S' },
+      task: { ko: '연습장에 "# 제목" 한 줄 쓰기' },
       hint: { anchor: 'editor', say: { ko: '연습장 노트를 클릭하고 맨 앞에 `# 오늘` 처럼 쳐 봐. # 다음에 한 칸 띄우는 걸 잊지 마.' } },
       fallback: { write: { op: 'append', path: NOTE_PAD, content: { ko: '# 오늘\n' } }, preview: false },
     },
@@ -1301,6 +1843,7 @@ const A3 = {
     {
       waitFor: 'fileHasText',
       args: { path: NOTE_PAD, pattern: '^- \\S' },
+      task: { ko: '연습장에 "- 목록" 한 줄 쓰기' },
       hint: { anchor: 'editor', say: { ko: '새 줄 맨 앞에 `- 할 일` 처럼 쳐 봐. 빼기 기호 다음에 한 칸.' } },
       fallback: { write: { op: 'append', path: NOTE_PAD, content: { ko: '- 세 줄 적기\n' } }, preview: false },
     },
@@ -1312,6 +1855,7 @@ const A3 = {
     {
       waitFor: 'fileHasText',
       args: { path: NOTE_PAD, pattern: '\\*\\*[^*\\n]+\\*\\*' },
+      task: { ko: '아무 단어나 별표 두 개로 감싸기' },
       hint: { anchor: 'editor', say: { ko: '`**중요**` 처럼 단어 앞뒤에 별표를 두 개씩 붙이면 돼.' } },
       fallback: { write: { op: 'append', path: NOTE_PAD, content: { ko: '**중요**\n' } }, preview: false },
     },
@@ -1373,6 +1917,7 @@ const A4 = {
     {
       waitFor: 'linkBetween',
       args: { from: NOTE_A, to: NOTE_B },
+      task: { ko: '고양이 노트에 [[츄르]] 링크 걸기' },
       hint: { anchor: 'editor', say: { ko: '고양이 노트 아래쪽에 `[[츄르]]`. 이름을 대괄호 두 개로 감싸면 돼.' } },
       fallback: { write: { op: 'append', path: NOTE_A, content: { ko: '관련: [[츄르]]\n' } }, preview: false },
     },
@@ -1399,6 +1944,7 @@ const A4 = {
         ko: '가운데에 그래프 뷰가 새 탭으로 열렸어.||"고양이"랑 "츄르" 점 사이에 선이 보이지? 방금 만든 링크야. 점이 작아서 이름이 안 보이면 마우스 휠을 굴려서 확대해 봐.||다른 점들은 볼트에 있는 다른 노트들이야. 어디에도 이어지지 않은 노트는 점만 혼자 떠 있어.',
       },
     },
+    BIG_VAULT,
     { say: { ko: '지금은 네가 직접 이었지만, 위키를 만들면 이 링크를 AI 가 대신 걸어 줘.||노트가 쌓일수록 이 그림에 선이 점점 많아질 거야.||그래프 뷰는 다 봤으면 위쪽 탭의 X 를 눌러 닫으면 돼.' } },
     { do: 'unpoint' },
     {
@@ -1455,7 +2001,7 @@ const A5 = {
   ],
 };
 
-module.exports = { A0, A1, A2, A3, A4, A5, COURSE_A: [A0, A1, A2, A3, A4, A5], GRAPH_RIBBON };
+module.exports = { A0, A1, A2, A3, A4, A5, COURSE_A: [A0, A1, A2, A3, A4, A5], GRAPH_RIBBON, BIG_VAULT };
 
 };
 
@@ -1472,7 +2018,7 @@ __defs["core/lessons/courseB"] = function (module, exports, require) {
 // A 에서 만든 것(고양이 · 츄르 노트, "오늘 알게 된 것")을 말할 때는 "옵시디언 사용법 기초 과정에서 만든" 노트라고 밝힌다.
 'use strict';
 const T = require('../templates');
-const { GRAPH_RIBBON } = require('./courseA');
+const { GRAPH_RIBBON, BIG_VAULT } = require('./courseA');
 
 const C_SB = { ko: 'practice:wiki/concepts/개인 위키.md', en: 'practice:wiki/concepts/Personal wiki.md', zh: 'practice:wiki/concepts/个人维基.md' };
 const RAW_README = { ko: 'practice:raw/README.md', en: 'practice:raw/README.md', zh: 'practice:raw/README.md' };
@@ -1499,7 +2045,7 @@ const B0 = {
       card: {
         title: { ko: 'raw · wiki · AGENTS.md' },
         body: {
-          ko: '1. **raw 폴더**: 사용자가 재료(raw 폴더 속 파일)를 넣는 곳. 메모, 저장한 기사, 회의 기록 같은 걸 여기 넣어. raw 는 "가공하기 전"이라는 뜻이야. 그러니까 **AI 는 raw 폴더 속 파일은 절대 건드리지 않아.** 읽기만 해.\n\n2. **wiki 폴더**: wiki 폴더는 **AI 만 수정할 수 있어.** raw 폴더에 사용자가 넣어 둔 재료(raw 폴더 속 파일)에서 여러 인사이트를 뽑아 AI 가 wiki 폴더에 정리하는 거야. 요약, 개념 정리, 목차가 여기 생겨.\n\n3. **AGENTS.md**: AI 에게 주는 규칙 파일. "재료(raw 폴더 속 파일)를 이렇게 정리해 줘"라는 설명서야. AI 는 일을 시작하기 전에 이 파일부터 읽어.\n\nLLM Wiki 는 이 세 가지가 전부야.',
+          ko: '1. **raw 폴더**: 사용자가 재료(raw 폴더 속 파일)를 넣는 곳. 메모, 저장한 기사, 회의 기록 같은 걸 여기 넣어. raw 는 "가공하기 전"이라는 뜻이야. 그러니까 **AI 는 raw 폴더 속 파일은 절대 건드리지 않아.** 읽기만 해.\n\n2. **wiki 폴더**: **AI 만 고치기로 약속한 곳**이야. 사용자는 읽기만 해. raw 폴더에 사용자가 넣어 둔 재료(raw 폴더 속 파일)에서 여러 인사이트를 뽑아 AI 가 wiki 폴더에 정리하는 거야. 요약, 개념 정리, 목차가 여기 생겨.\n\n3. **AGENTS.md**: AI 에게 주는 규칙 파일. "재료(raw 폴더 속 파일)를 이렇게 정리해 줘"라는 설명서야. AI 는 일을 시작하기 전에 이 파일부터 읽어.\n\nLLM Wiki 는 이 세 가지가 전부야.',
         },
         figure: ROOMS,
         buttons: [{ ko: '만들어 보자' }],
@@ -1532,7 +2078,7 @@ const B0 = {
     },
     {
       say: {
-        ko: '이제 만들게. 세 가지에 더해서 몇 개를 같이 만들 거야.||raw 폴더 안엔 **README.md**, wiki 폴더 안엔 **index.md** 와 **log.md** 를 넣을 거야.||**README.md** 는 "이 폴더가 뭐 하는 곳인지" 알려 주는 안내 파일이야. raw 폴더를 열면 AI 가 가장 처음 읽게 되는 파일이라서, 관례대로 README(읽어 주세요)라는 이름을 붙여.||index.md 와 log.md 는 조금 뒤에 설명할게.',
+        ko: '이제 만들게. 세 가지에 더해서 몇 개를 같이 만들 거야.||raw 폴더 안엔 **README.md**, wiki 폴더 안엔 **index.md** 와 **log.md** 를 넣을 거야.||**README.md** 는 "이 폴더가 뭐 하는 곳인지" 알려 주는 안내 파일이야. 폴더 안내에는 관례대로 README(읽어 주세요)라는 이름을 붙여. AI 가 일하는 규칙은 AGENTS.md 에, raw 폴더 설명은 여기에 있는 거야.||index.md 와 log.md 는 조금 뒤에 설명할게.',
       },
     },
     {
@@ -1567,6 +2113,7 @@ const B0 = {
     {
       waitFor: 'fileOpened',
       args: { path: 'practice:AGENTS.md' },
+      task: { ko: 'AGENTS.md 열어 보기' },
       hint: { anchor: 'file:practice:AGENTS.md', say: { ko: '왼쪽 파일 탐색기의 연습 폴더 안에서 AGENTS.md 를 클릭해 봐.' } },
       fallback: { open: 'practice:AGENTS.md' },
     },
@@ -1690,6 +2237,15 @@ const B2 = {
         ],
       },
     },
+    {
+      quiz: {
+        q: { ko: '재료 하나를 요리(ingest)하면 어떻게 될까?' },
+        choices: [{ ko: 'wiki 에 노트 여러 개가 생기거나 바뀐다' }, { ko: '재료가 wiki 폴더로 옮겨진다' }],
+        answer: 0,
+        fb: { ko: '맞아. 재료(raw 폴더 속 파일)는 그대로 있고, 정리한 노트가 wiki 에 생겨.' },
+        wrong: { ko: '재료(raw 폴더 속 파일)는 raw 폴더에 그대로 있어. AI 는 읽기만 하거든. 다시 골라 봐.' },
+      },
+    },
     { done: true },
   ],
 };
@@ -1709,6 +2265,7 @@ const B3 = {
     {
       waitFor: 'fileOpened',
       args: { path: C_SB },
+      task: { ko: '"개인 위키" 노트 열기' },
       hint: { anchor: 'folder:practice:wiki/concepts', say: { ko: 'wiki 폴더와 그 안의 개념 폴더(concepts)를 펼치고 "개인 위키"를 클릭해 봐.' } },
       fallback: { open: C_SB },
     },
@@ -1775,6 +2332,7 @@ const B4 = {
         ko: '점이 몇 개 있고 선도 몇 개 있지? 아직은 단출해.||그래프 뷰는 볼트 전체를 보여 줘서, raw · wiki 말고 다른 노트도 같이 보여. 옵시디언 사용법 기초 과정(A4)에서 만든 고양이, 츄르 노트가 선으로 이어져 있는 것도 보일 거야.||이제 재료(raw 폴더 속 파일)를 하나 더 넣고 요리(ingest)한 다음, 어떻게 바뀌는지 보자.',
       },
     },
+    BIG_VAULT,
     { do: 'unpoint' },
     { say: { ko: '이번 재료(raw 폴더 속 파일)는 "왜 다들 실패하나"라는 글이야.||확인 창이 두 번 뜰 거야. 한 번은 재료(raw 폴더 속 파일) 넣기, 한 번은 요리(ingest). 둘 다 "만들기"를 눌러 줘.' } },
     { replay: 'raw', n: 2, carry: false },
@@ -1807,6 +2365,15 @@ const B4 = {
         buttons: [{ ko: '알았어' }],
       },
     },
+    {
+      quiz: {
+        q: { ko: '채팅에 파일을 올려 묻는 것과 LLM Wiki 의 가장 큰 차이는?' },
+        choices: [{ ko: '정리한 결과가 노트로 쌓인다' }, { ko: 'AI 가 더 빨리 답한다' }],
+        answer: 0,
+        fb: { ko: '맞아. 새 재료(raw 폴더 속 파일)가 들어올 때마다 옛 노트도 같이 좋아져.' },
+        wrong: { ko: '빠르기 얘기가 아니야. 대화가 끝난 뒤에 무엇이 남는지 떠올려 봐.' },
+      },
+    },
     { done: true },
   ],
 };
@@ -1826,7 +2393,7 @@ const B5 = {
         ko: '물어보면 AI 는 이 순서로 답해.||1. 먼저 목차(index.md)를 보고,||2. 질문과 관련된 노트를 열어 읽은 다음,||3. 답 끝에 **어느 노트를 보고 답했는지(출처)**를 달아.||출처가 있으니까, 답이 맞는지 원래 노트를 열어서 확인할 수 있어.',
       },
     },
-    { say: { ko: '지금은 연습이라 질문 세 개에 대한 답을 raw 폴더의 재료를 바탕으로 미리 기록해 뒀어. 하나씩 눌러 보고, 다 봤으면 "넘어가기" 버튼을 눌러 줘.||마음에 드는 답이 있으면 "위키에 저장"도 눌러 봐.' } },
+    { say: { ko: '지금은 연습이라 질문 세 개에 대한 답을 raw 폴더의 재료를 바탕으로 미리 기록해 뒀어. 하나씩 눌러 보고, 다 봤으면 맨 아래 버튼을 눌러 줘.||세 질문 중 하나는 위키가 아직 모르는 거야. 그럴 때 AI 가 어떻게 답하는지도 봐.||마음에 드는 답이 있으면 "위키에 저장"도 눌러 봐.' } },
     { replay: 'query' },
     {
       say: {
@@ -1840,6 +2407,15 @@ const B5 = {
           ko: '1. **어디를 보라고 말해 줘.** 예: "raw 폴더에 있는 지난주 기록을 읽고"\n2. **답의 모양을 정해 줘.** 예: "표로 정리해 줘", "체크리스트로 만들어 줘"\n3. **"기록에 없으면 없다고 말해 줘"를 붙여.** 이 한 줄이 있으면 AI 가 없는 내용을 지어내는 걸 크게 줄일 수 있어.',
         },
         buttons: [{ ko: '알았어' }],
+      },
+    },
+    {
+      quiz: {
+        q: { ko: 'AI 가 "위키에 없어"라고 답하면 어떻게 할까?' },
+        choices: [{ ko: '그 내용이 담긴 재료를 넣고 요리한다' }, { ko: 'AI 에게 아는 대로 채워 달라고 한다' }],
+        answer: 0,
+        fb: { ko: '맞아. 위키에 없다는 건 재료(raw 폴더 속 파일)가 없다는 뜻이야. 넣고 요리(ingest)하면 그때부터 답할 수 있어.' },
+        wrong: { ko: '근거 없는 내용이 위키에 섞이면, 나중에 뭐가 네 기록인지 알 수 없게 돼. 다시 골라 봐.' },
       },
     },
     { done: true },
@@ -1860,7 +2436,7 @@ const B6 = {
     ko: '이번 시간엔 재료(raw 폴더 속 파일)를 하나 더 요리(ingest)한 다음, 노트가 쌓이면 생기는 문제를 AI 가 찾아 알려 주고, 사용자가 좋다고 하면 고치는 작업(lint)을 볼 거야.',
   },
   steps: [
-    { say: { ko: '재료(raw 폴더 속 파일)를 하나 더 넣고 요리(ingest)해 보자. 이번 건 "AI 한테 시키는 법"에 대한 글이야.||이번에도 확인 창이 두 번 뜰 거야. 재료(raw 폴더 속 파일) 넣기 한 번, 요리(ingest) 한 번. 둘 다 "만들기"를 눌러 줘.' } },
+    { say: { ko: '재료(raw 폴더 속 파일)를 하나 더 넣고 요리(ingest)해 보자. 이번 건 "AI 한테 시키는 법"에 대한 글이야. 지난 시간에 위키가 "없어"라고 했던 바로 그 내용이지.||이번에도 확인 창이 두 번 뜰 거야. 재료(raw 폴더 속 파일) 넣기 한 번, 요리(ingest) 한 번. 둘 다 "만들기"를 눌러 줘.' } },
     { replay: 'raw', n: 3, carry: false },
     { replay: 'ingest', stage: 3 },
     { waitFor: 'fileCountIn', args: { path: 'practice:wiki/concepts', min: 7 }, hint: { say: { ko: '확인 창에서 "만들기"를 눌러 줘.' } } },
@@ -1920,13 +2496,32 @@ const B7 = {
         q: { ko: 'AI 가 노트 쓰는 방식을 바꾸고 싶으면?' },
         choices: [{ ko: 'AGENTS.md 에 규칙을 적는다' }, { ko: '노트를 하나씩 직접 고친다' }],
         answer: 0,
-        fb: { ko: '맞아. 규칙 한 줄이 모든 노트에 적용돼.' },
+        fb: { ko: '맞아. 새 노트엔 바로 적용되고, 있던 노트는 "다시 정리해 줘" 하면 돼.' },
         wrong: { ko: 'wiki 노트는 AI 만 고치는 거고, 하나씩 고치다 보면 금방 지쳐. 다시 골라 봐.' },
       },
     },
     { done: true },
   ],
 };
+
+// 실제 AI 로 요리 한 번. 졸업한 뒤 "내 위키"의 요리하기도 이 단계를 그대로 돈다 (core/realmode.js cook)
+// 복붙으로 하면 real: 'ingest' 안에서 다 끝나서(vars.ingestDone) 기다리지 않는다
+const COOK = [
+  { real: 'ingest' },
+  { do: 'mood', mood: 'wait', skipIf: 'ingestDone' },
+  {
+    waitFor: 'filesTouched',
+    args: { path: 'practice:wiki', since: '$ingestAt' },
+    skipIf: 'ingestDone',
+    task: { ko: 'AI 가 wiki 에 노트를 쓸 때까지 기다리기' },
+    hint: { anchor: 'folder:practice:wiki', say: { ko: 'AI 가 다 쓰면 wiki 폴더에 새 노트가 생기거나 있던 노트가 바뀌어. 아직이면 AI 창을 한번 확인해 봐.' } },
+    helpAsk: { ko: 'AI 가 아직이야? 막힌 데가 있으면 같이 풀어 보자.' },
+    helpLabel: { ko: '막혔어' },
+    fallback: { real: 'rescue' },
+  },
+  { do: 'mood', mood: 'idle' },
+  { real: 'settle' },
+];
 
 const B8 = {
   id: 'B8',
@@ -1947,7 +2542,7 @@ const B8 = {
       card: {
         title: { ko: '재료 하나 넣기' },
         body: {
-          ko: 'raw 폴더에 **네 글 하나**를 넣어 줘. 이게 네 첫 재료(raw 폴더 속 파일)야. 방법은 편한 걸로 골라.\n\n1. 볼트에 있는 네 노트 하나를 파일 탐색기에서 raw 폴더 위로 끌어다 놓기 (원래 있던 자리에선 옮겨져). 옵시디언 사용법 기초 과정(A1)에서 만든 "오늘 알게 된 것" 노트도 좋아.\n2. raw 폴더를 오른쪽 클릭해서 새 노트를 만들고, 오늘 있었던 일 세 줄 기록하기\n3. Web Clipper 로 기사 하나 저장하기\n\n고르기 어려우면 그냥 기다려. 조금 있다가 내가 연습용 재료(raw 폴더 속 파일)를 대신 넣어 줄지 물어볼게.',
+          ko: 'raw 폴더에 **네 글 하나**를 넣어 줘. 이게 네 첫 재료(raw 폴더 속 파일)야. 방법은 편한 걸로 골라.\n\n1. 볼트에 있는 네 노트 하나를 파일 탐색기에서 raw 폴더 위로 끌어다 놓기 (원래 있던 자리에선 옮겨져). 옵시디언 사용법 기초 과정(A1)에서 만든 "오늘 알게 된 것" 노트도 좋아.\n2. raw 폴더를 오른쪽 클릭해서 새 노트를 만들고, 오늘 있었던 일 세 줄 기록하기\n3. Web Clipper 로 기사 하나 저장하기\n\n고르기 어려우면 "지금 할 일" 칸의 **대신 해 줘**를 눌러. 연습용 재료(raw 폴더 속 파일)를 내가 넣어 줄게.',
         },
         buttons: [{ ko: '알았어' }],
       },
@@ -1955,8 +2550,9 @@ const B8 = {
     { do: 'point', anchor: 'folder:practice:raw', label: { ko: 'raw 폴더' } },
     { do: 'mood', mood: 'wait' },
     {
-      waitFor: 'fileCountIn',
-      args: { path: 'practice:raw', min: 5 },
+      waitFor: 'freshRaw',
+      args: {},
+      task: { ko: 'raw 폴더에 네 글 하나 넣기' },
       hint: { anchor: 'folder:practice:raw', say: { ko: '노트 하나를 파일 탐색기에서 이 raw 폴더 위로 끌어다 놓으면 돼.' } },
       fallback: {
         write: {
@@ -1969,14 +2565,7 @@ const B8 = {
     },
     { do: 'unpoint' },
     { do: 'mood', mood: 'idle' },
-    { real: 'ingest' },
-    { do: 'mood', mood: 'wait' },
-    {
-      waitFor: 'newFileUnder',
-      args: { path: 'practice:wiki', since: '$ingestAt' },
-      hint: { anchor: 'folder:practice:wiki', say: { ko: 'AI 가 다 쓰면 wiki 폴더에 새 노트가 생겨. 아직이면 AI 창을 한번 확인해 봐.' } },
-    },
-    { do: 'mood', mood: 'idle' },
+    ...COOK,
     { do: 'act', motion: 'tgradcap', ms: 2300 },
     { say: { ko: '네 재료(raw 폴더 속 파일)로, 네 AI 가 만든 첫 노트가 생겼어. 수료 축하해!' }, kind: 'cheer' },
     {
@@ -1993,7 +2582,7 @@ const B8 = {
       card: {
         title: { ko: '다음에 쓸 도구' },
         body: {
-          ko: '이 연습 폴더를 그대로 계속 써도 되고, 더 본격적인 도구로 옮겨 가도 돼.\n\n1. **Karpathy LLM Wiki 플러그인**: 카파시의 LLM Wiki 아이디어를 구현한 커뮤니티 플러그인이야. 이름에 카파시가 들어가지만 카파시가 직접 만든 건 아니야. 옵시디언 설정의 커뮤니티 플러그인에서 설치할 수 있어. 위키 폴더를 이 연습 폴더의 `wiki` 로 지정하면 지금까지 만든 노트에 이어서 쓸 수 있어.\n2. **클로드 데스크톱 앱**: 볼트 폴더를 연결해 두면 "ingest 해 줘" 한마디로 요리(ingest)할 수 있어.\n\n나는 화면 아래에 계속 있을게. 가끔 "오늘 세 줄 기록했어?" 하고 물어볼 거야.',
+          ko: '이 연습 폴더를 그대로 계속 써도 되고, 더 본격적인 도구로 옮겨 가도 돼.\n\n1. **Karpathy LLM Wiki 플러그인**: 카파시의 LLM Wiki 아이디어를 구현한 커뮤니티 플러그인이야. 이름에 카파시가 들어가지만 카파시가 직접 만든 건 아니야. 옵시디언 설정의 커뮤니티 플러그인에서 설치할 수 있어. 위키 폴더를 이 연습 폴더의 `wiki` 로 지정하면 지금까지 만든 노트에 이어서 쓸 수 있어.\n2. **클로드 데스크톱 앱**: 볼트 폴더를 연결해 두면 "ingest 해 줘" 한마디로 요리(ingest)할 수 있어.\n\n어떤 길로 가든, 진행 지도의 **내 위키** 칸에서 요리하기 · 물어보기 · 청소를 바로 시작할 수 있어.\n\n나는 화면 아래에 계속 있을게. 가끔 "오늘 세 줄 기록했어?" 하고 물어볼 거야.',
         },
         buttons: [{ ko: '고마워' }],
       },
@@ -2008,7 +2597,7 @@ const B8 = {
   ],
 };
 
-module.exports = { B0, B1, B2, B3, B4, B5, B6, B7, B8, COURSE_B: [B0, B1, B2, B3, B4, B5, B6, B7, B8] };
+module.exports = { COOK, B0, B1, B2, B3, B4, B5, B6, B7, B8, COURSE_B: [B0, B1, B2, B3, B4, B5, B6, B7, B8] };
 
 };
 
@@ -2022,13 +2611,8 @@ module.exports = {
   '만남, 그리고 화면 둘러보기': 'Hello, and a look around',
   '첫 시간이야. 인사하고, 옵시디언 화면이 어떻게 생겼는지 같이 둘러본 다음 연습용 폴더를 하나 만들 거야.': 'Our first lesson. We\'ll say hi, take a quick tour of the Obsidian screen, and then make a folder to practice in.',
   '안녕! 나는 이 수업을 맡은 고양이야.||이름은 아직 없어. 같이 하다가 좋은 이름이 떠오르면 지어 줘.': 'Hi! I\'m the cat teaching this class.||I don\'t have a name yet. If a good one comes to you along the way, go ahead and give me one.',
-  '"AI 가 알아서 정리해 주는 위키" 얘기 듣고 왔지?': 'You heard about the "wiki the AI organizes for you," right?',
-  '응, SNS 에서 봤어': 'Yeah, saw it on social media',
-  '그냥 궁금해서': 'Just curious',
-  '나도 그거 보고 해 보고 싶었는데, 막상 어디서부터 해야 할지 모르겠더라.||그래서 처음부터 하나씩 같이 해 보려고.': 'I saw it too and wanted to try, but I had no idea where to start.||So let\'s go through it together, step by step from the beginning.',
-  '궁금해서 왔으면 충분해.||처음부터 하나씩 같이 해 보자.': 'Curious is plenty.||Let\'s go through it together, one step at a time.',
   '수업은 두 부분이야.||앞부분(A)은 옵시디언 기본 사용법이고, 뒷부분(B)은 AI 가 정리해 주는 위키를 실제로 만들어 보는 거야. 레슨 하나는 5분 안팎이야.': 'The class has two parts.||Part A covers Obsidian basics, and part B is where we actually build a wiki the AI organizes for you. Each lesson takes about 5 minutes.',
-  '말풍선 보는 법부터 알려 줄게.||내 말은 네가 넘기기 전까지 그대로 있어. 다 읽었으면 말풍선을 한 번 누르면 다음 말로 넘어가.||지나간 말을 다시 보고 싶으면 왼쪽 아래 "← 이전"을 누르면 돼. 지금 한번 눌러 봐도 좋아.': 'First, how speech bubbles work.||What I say stays put until you move on. When you\'re done reading, click the bubble once to see the next line.||Want to see an earlier line again? Click "← Back" at the bottom left. Feel free to try it now.',
+  '말풍선 보는 법부터 알려 줄게.||내 말은 네가 넘기기 전까지 그대로 있어. 다 읽었으면 말풍선을 한 번 누르면 다음 말로 넘어가.||지나간 말을 다시 보고 싶으면 왼쪽 아래 "← 이전"을 누르면 돼. 지금 한번 눌러 봐도 좋아.||직접 해 볼 게 있으면 내 머리 위에 **"지금 할 일"** 칸이 떠. 막히면 거기서 힌트를 보거나 "대신 해 줘"를 누르면 돼.': 'First, how speech bubbles work.||What I say stays put until you move on. When you\'re done reading, click the bubble once to see the next line.||Want to see an earlier line again? Click "← Back" at the bottom left. Feel free to try it now.||When there\'s something for you to do, a **"To do now"** box appears above my head. If you get stuck, click it for a hint or "Do it for me."',
   '이제 옵시디언 화면을 같이 둘러보자. 처음엔 세 군데만 알면 돼. 하나씩 깜빡이는 테두리로 짚어 줄게.': 'Now let\'s look around the Obsidian screen. You only need to know three spots for now. I\'ll point each one out with a blinking outline.',
   '파일 탐색기': 'File explorer',
   '1. 왼쪽 칸은 **파일 탐색기**야.||지금 옵시디언이 열고 있는 폴더 안의 폴더와 노트가 여기 목록으로 다 나와. 노트를 열 때도 여기서 이름을 클릭하면 돼.': '1. The left pane is the **File explorer**.||It lists every folder and note inside the folder Obsidian has open. To open a note, just click its name here.',
@@ -2037,7 +2621,7 @@ module.exports = {
   '3. 가운데 넓은 곳은 노트를 열어서 읽고 쓰는 화면이야.||노트를 여러 개 열면 위쪽에 탭으로 쌓여. 웹 브라우저 탭이랑 똑같아.': '3. The big area in the middle is where you open, read, and write notes.||Open several notes and they stack up as tabs along the top, just like browser tabs.',
   '하나만 더. 옵시디언이 열고 있는 이 폴더 전체를 **볼트(vault)**라고 불러. 한국어 화면에선 "보관함"이라고 나와.||볼트가 정확히 뭔지는 A2 에서 직접 확인해 볼 거야.': 'One more thing. The whole folder Obsidian has open is called a **vault**.||We\'ll see exactly what a vault is in A2.',
   '이제 연습할 폴더를 만들자.||볼트 안에 폴더를 하나 새로 만들고, 수업에서 하는 건 전부 그 안에서만 해. 네가 원래 갖고 있던 노트는 건드리지 않아.': 'Now let\'s make a folder to practice in.||We\'ll create a new folder inside your vault and do everything in class inside it. Your existing notes won\'t be touched.',
-  '"{root}" 라는 폴더를 만들어도 될까?': 'Okay if I create a folder called "{root}"?',
+  '이제 "{root}" 폴더를 만들어도 될까?': 'Okay if I create a folder called "{root}"?',
   '응, 만들어': 'Sure, go ahead',
   '잠깐만': 'Hold on',
   '알았어. 준비되면 맨 왼쪽 아이콘 줄에서 고양이 아이콘을 눌러 줘. 거기서부터 이어서 할게.': 'Got it. When you\'re ready, click the cat icon in the ribbon on the far left. We\'ll pick up from there.',
@@ -2068,11 +2652,11 @@ module.exports = {
   '4. 정리가 멈추는 이유 — **관리**(분류 · 연결 · 고치기)가 힘들어서': '4. Why organizing stalls — **upkeep** (sorting · linking · fixing) is hard work',
   '5. 그 관리를 AI 한테 맡기면 된다는 걸 알았어.||사용자는 재료를 고르고 방향을 정하고 질문하고, 분류하고 잇고 요약하는 건 AI 가 하는 거야.': '5. Then I learned you can hand that upkeep to an AI.||You pick the ingredients, set the direction and ask the questions. Sorting, linking, and summarizing is the AI\'s job.',
   '## 해결: LLM Wiki': '## The fix: LLM Wiki',
-  '**LLM Wiki** — 관리는 AI, 사용자는 넣고 읽기': '**LLM Wiki** — the AI does the upkeep, you add and read',
+  '**LLM Wiki** — 관리는 AI, 사용자는 재료 고르고 묻기': '**LLM Wiki** — the AI does the upkeep, you pick ingredients and ask',
   '5. LLM Wiki 가 뭐냐면': '5. So what\'s an LLM Wiki?',
   'AI 가 관리해 주는 개인 위키를 **LLM Wiki** 라고 해. LLM 은 ChatGPT 나 클로드 같은 AI 를 가리키는 말이야. 2026년 4월에 AI 연구자 **안드레 카파시(Andrej Karpathy)**가 이 방법을 글로 소개하면서 널리 알려졌어.\n\n카파시 글의 핵심은 **정리한 결과가 쌓인다**는 거야. AI 가 질문에 답하고 끝나는 게 아니라, 정리한 내용을 위키에 노트로 남기고 새 글이 들어올 때마다 고쳐 나가. 사람이 하다 지치던 관리를 AI 가 맡는 거지.\n\n여기에 이 수업이 하나 덧붙이고 싶은 게 있어. 위키가 쓸모 있으려면 **AI 가 읽을 거리**가 있어야 해. 사용자가 평소에 어떤 식으로 일하는지, 어떤 일을 왜 그렇게 정했는지 같은 **사용자의 일과 맥락에 대한 기록**이 쌓여야 AI 가 사용자에게 맞는 답을 줄 수 있어. AI 답이 뻔하게 느껴지는 건 대개 읽을 기록이 없어서야.': 'A personal wiki that an AI maintains for you is called an **LLM Wiki**. LLM refers to AIs like ChatGPT or Claude. The idea spread widely after AI researcher **Andrej Karpathy** wrote it up in April 2026.\n\nThe core of Karpathy\'s piece is that **organized results build up**. The AI doesn\'t just answer a question and move on: it keeps what it organized as notes in the wiki and updates them every time new writing comes in. It takes over the upkeep that used to wear people out.\n\nThis course wants to add one thing. For the wiki to be useful, **the AI needs something to read**. Records of how you usually work and why you decided things the way you did, **records of your work and context**, have to build up before the AI can give you answers that fit you. When AI answers feel generic, it\'s usually because there\'s nothing about you to read.',
   '사용자': 'You',
-  '글을 넣고, 읽는다': 'Add writing, read',
+  '재료 고르기 · 질문하기': 'Pick ingredients · ask',
   'AI': 'AI',
   '분류 · 연결 · 요약': 'Sort · link · summarize',
   '알았어': 'Got it',
@@ -2106,7 +2690,7 @@ module.exports = {
   '맞아. 정리는 AI 가 할 일이야.': 'Right. Organizing is the AI\'s job.',
   '그건 4번 얘기에서 일주일 만에 지친 방법이야. 다시 골라 봐.': 'That\'s the approach from story 4 that burned out in a week. Try again.',
   '옵시디언 노트는 그냥 파일이다': 'Obsidian notes are just files',
-  '이번 시간엔 옵시디언이 어떤 앱인지 알아보고, 아까 쓴 노트가 네 컴퓨터에 진짜 파일로 저장돼 있는지 윈도우 폴더 창에서 직접 확인해 볼 거야.': 'This time we\'ll see what kind of app Obsidian is, and check in a Windows folder window that the note you wrote earlier really is a file on your computer.',
+  '이번 시간엔 옵시디언이 어떤 앱인지 알아보고, 아까 쓴 노트가 네 컴퓨터에 진짜 파일로 저장돼 있는지 {folderWindow}에서 직접 확인해 볼 거야.': 'This time we\'ll see what kind of app Obsidian is, and check in {folderWindow} that the note you wrote earlier really is a file on your computer.',
   '옵시디언이 어떤 앱인지부터 말해 줄게.||옵시디언은 컴퓨터에 있는 폴더 하나를 열어서, 그 안의 글 파일을 보기 좋게 보여 주고 고칠 수 있게 해 주는 앱이야.': 'Let me start with what Obsidian is.||Obsidian opens a folder on your computer and shows the text files inside it in a nice, readable way so you can edit them.',
   '## 옵시디언': '## Obsidian',
   '컴퓨터의 **폴더를 열어 보여 주는 앱**': 'An **app that opens a folder on your computer and shows it**',
@@ -2116,12 +2700,12 @@ module.exports = {
   '**볼트**(보관함) — 옵시디언이 여는 폴더': '**Vault** — the folder Obsidian opens',
   '**노트** — 볼트 안의 `.md` 파일 하나': '**Note** — one `.md` file inside the vault',
   '서버 · 회원가입 없음 → 파일은 사용자 것': 'No server · no sign-up → the files are yours',
-  '직접 확인해 보자. 아까 쓴 "오늘 알게 된 것" 노트를 윈도우 폴더 창에서 열어 볼게.': 'Let\'s check for ourselves. I\'ll open the "What I learned today" note you wrote earlier in a Windows folder window.',
+  '직접 확인해 보자. 아까 쓴 "오늘 알게 된 것" 노트를 {folderWindow}에서 열어 볼게.': 'Let\'s check for ourselves. I\'ll open the "What I learned today" note you wrote earlier in {folderWindow}.',
   '오늘 알게 된 것': 'What I learned today',
   '혼자 할 땐 이렇게 해. 파일 탐색기에서 노트 이름 위에 마우스를 두고 **오른쪽 버튼**을 누르면 메뉴가 떠.||거기서 **"폴더에서 보기"**를 고르면 돼. 맥에선 "Finder에서 보기"라고 나와.||이번엔 내가 대신 열어 줄게.': 'Here\'s how to do it on your own. In the File explorer, hover over a note\'s name and **right-click** to open a menu.||Then pick **"Show in system explorer"**. On a Mac it says "Reveal in Finder".||This time I\'ll open it for you.',
   '## 파일 위치 보기': '## Finding the file',
   '노트 **우클릭 → 폴더에서 보기**': '**Right-click** a note **→ Show in system explorer**',
-  '윈도우 폴더 창이 하나 떴지? 그 안에 "오늘 알게 된 것.md" 파일이 있을 거야.||그 파일이 방금 네가 옵시디언에서 쓴 노트야. 확인했으면 옵시디언으로 돌아와서 눌러 줘.': 'See the Windows folder window that popped up? There should be a "What I learned today.md" file in it.||That file is the note you just wrote in Obsidian. Once you\'ve seen it, come back to Obsidian and click below.',
+  '{folderWindow}이 하나 떴지? 그 안에 "오늘 알게 된 것.md" 파일이 있을 거야.||그 파일이 방금 네가 옵시디언에서 쓴 노트야. 확인했으면 옵시디언으로 돌아와서 눌러 줘.': 'Did {folderWindow} pop up? There should be a "What I learned today.md" file in it.||That file is the note you just wrote in Obsidian. Once you\'ve seen it, come back to Obsidian and click below.',
   '봤어': 'Saw it',
   '창이 안 떴어': 'No window showed up',
   '폴더 창이 옵시디언 뒤에 가려져 있을 수도 있어. 화면 아래 작업 표시줄을 한번 봐 줘.||그래도 없으면 나중에 노트 이름을 오른쪽 클릭해서 "폴더에서 보기"로 직접 열어 봐.': 'The folder window might be hiding behind Obsidian. Take a look at the taskbar at the bottom of the screen.||If it\'s still not there, later on right-click the note\'s name and open it yourself with "Show in system explorer".',
@@ -2133,7 +2717,7 @@ module.exports = {
   '컴퓨터 폴더 안의 파일 하나': 'A file in a folder on your computer',
   '옵시디언 서버에 올라간 글': 'Text uploaded to Obsidian\'s server',
   '맞아. 그래서 사용자 것이고, AI 도 읽을 수 있어.': 'Right. So it\'s yours, and the AI can read it too.',
-  '옵시디언엔 서버가 없어. 방금 윈도우 폴더 창에서 파일을 봤잖아. 다시 골라 봐.': 'Obsidian has no server. You just saw the file in a Windows folder window. Try again.',
+  '옵시디언엔 서버가 없어. 방금 {folderWindow}에서 파일을 봤잖아. 다시 골라 봐.': 'Obsidian has no server. You just saw the file in {folderWindow}. Try again.',
   '마크다운 기호 세 개': 'Three Markdown symbols',
   '이번 시간엔 노트에 쓰는 마크다운 기호 세 개를 직접 쳐 보고, AI 가 왜 이 형식을 잘 읽는지 알아볼 거야.': 'This time you\'ll type three Markdown symbols into a note yourself, and we\'ll see why AI reads this format so well.',
   '옵시디언 노트는 **마크다운**이라는 방식으로 써.||글 앞뒤에 기호 몇 개를 붙여서 "여긴 제목", "여긴 목록" 하고 표시하는 방식이야. 아까 본 `.md` 가 마크다운 파일이라는 뜻이야.': 'Obsidian notes are written in **Markdown**.||You add a few symbols around your text to mark "this is a heading" or "this is a list." That `.md` you saw earlier means it\'s a Markdown file.',
@@ -2230,7 +2814,7 @@ module.exports = {
   'LLM Wiki 코스 첫 시간이야. 위키를 이루는 세 가지(raw 폴더 · wiki 폴더 · AGENTS.md)가 각각 뭘 하는지 알아보고, 연습 폴더 안에 직접 만들어 볼 거야.': 'This is the first lesson of the LLM Wiki course. You\'ll see what each of the three parts of a wiki (raw folder · wiki folder · AGENTS.md) does, then build them yourself inside the practice folder.',
   '이제 진짜 위키를 만들어 보자.||생각보다 간단해. 폴더 두 개랑 파일 하나면 돼.': 'Now let\'s build a real wiki.||It\'s simpler than you think. Two folders and one file.',
   'raw · wiki · AGENTS.md': 'raw · wiki · AGENTS.md',
-  '1. **raw 폴더**: 사용자가 재료(raw 폴더 속 파일)를 넣는 곳. 메모, 저장한 기사, 회의 기록 같은 걸 여기 넣어. raw 는 "가공하기 전"이라는 뜻이야. 그러니까 **AI 는 raw 폴더 속 파일은 절대 건드리지 않아.** 읽기만 해.\n\n2. **wiki 폴더**: wiki 폴더는 **AI 만 수정할 수 있어.** raw 폴더에 사용자가 넣어 둔 재료(raw 폴더 속 파일)에서 여러 인사이트를 뽑아 AI 가 wiki 폴더에 정리하는 거야. 요약, 개념 정리, 목차가 여기 생겨.\n\n3. **AGENTS.md**: AI 에게 주는 규칙 파일. "재료(raw 폴더 속 파일)를 이렇게 정리해 줘"라는 설명서야. AI 는 일을 시작하기 전에 이 파일부터 읽어.\n\nLLM Wiki 는 이 세 가지가 전부야.': '1. **raw folder**: where you put your ingredients (the files in the raw folder). Notes, saved articles, meeting notes: they all go here. "Raw" means "not yet processed." So **the AI never touches the files in the raw folder.** It only reads them.\n\n2. **wiki folder**: **only the AI edits the wiki folder.** The AI pulls insights out of the ingredients you put in raw and organizes them in the wiki folder. Summaries, concept notes and the contents page live here.\n\n3. **AGENTS.md**: the rules file you give the AI. It\'s a manual that says "organize the ingredients like this." The AI reads this file before it starts any work.\n\nThat\'s all an LLM Wiki is: these three things.',
+  '1. **raw 폴더**: 사용자가 재료(raw 폴더 속 파일)를 넣는 곳. 메모, 저장한 기사, 회의 기록 같은 걸 여기 넣어. raw 는 "가공하기 전"이라는 뜻이야. 그러니까 **AI 는 raw 폴더 속 파일은 절대 건드리지 않아.** 읽기만 해.\n\n2. **wiki 폴더**: **AI 만 고치기로 약속한 곳**이야. 사용자는 읽기만 해. raw 폴더에 사용자가 넣어 둔 재료(raw 폴더 속 파일)에서 여러 인사이트를 뽑아 AI 가 wiki 폴더에 정리하는 거야. 요약, 개념 정리, 목차가 여기 생겨.\n\n3. **AGENTS.md**: AI 에게 주는 규칙 파일. "재료(raw 폴더 속 파일)를 이렇게 정리해 줘"라는 설명서야. AI 는 일을 시작하기 전에 이 파일부터 읽어.\n\nLLM Wiki 는 이 세 가지가 전부야.': '1. **raw folder**: where you put your ingredients (the files in the raw folder). Notes, saved articles, meeting notes: they all go here. "Raw" means "not yet processed." So **the AI never touches the files in the raw folder.** It only reads them.\n\n2. **wiki folder**: we agree that **only the AI edits here.** You just read. The AI pulls insights out of the ingredients you put in raw and organizes them in the wiki folder. Summaries, concept notes and the contents page live here.\n\n3. **AGENTS.md**: the rules file you give the AI. It\'s a manual that says "organize the ingredients like this." The AI reads this file before it starts any work.\n\nThat\'s all an LLM Wiki is: these three things.',
   '사용자가 재료를 넣는 곳': 'Where you put ingredients',
   'AI 만 고치는 노트': 'Notes only the AI edits',
   'AI 에게 주는 규칙': 'Rules for the AI',
@@ -2247,9 +2831,9 @@ module.exports = {
   '꼭 그렇진 않아. 요즘 AI 도구들이 폴더에서 이 이름의 파일을 먼저 찾아 읽는 경우가 많아서 이 이름을 쓰는 거야. 클로드 코드는 CLAUDE.md 라는 이름을 찾기도 해.\n\n이름보다 중요한 건 AI 에게 일을 시킬 때 "이 파일부터 읽어"라고 말해 주는 거야. 수업 끝나고 혼자 할 때도 매번 그렇게 하게 될 거야.': 'Not really. A lot of AI tools these days look for a file with this name in a folder and read it first, so that\'s why we use it. Claude Code also looks for one called CLAUDE.md.\n\nWhat matters more than the name is telling the AI "read this file first" when you give it a job. You\'ll do that every time when you\'re on your own after the course, too.',
   '원래 있던 노트는 괜찮아?': 'Are my existing notes safe?',
   '응, 안 건드려. 이번에 만드는 건 전부 연습 폴더 안에 생겨.\n\n나중에 실제로 쓸 땐 이 연습 폴더를 그대로 키워도 되고, 다른 폴더에 같은 구조를 새로 만들어도 돼.': 'Yep, I won\'t touch them. Everything we make this time goes inside the practice folder.\n\nWhen you use it for real later, you can keep growing this practice folder, or set up the same structure in another folder.',
-  '이제 만들게. 세 가지에 더해서 몇 개를 같이 만들 거야.||raw 폴더 안엔 **README.md**, wiki 폴더 안엔 **index.md** 와 **log.md** 를 넣을 거야.||**README.md** 는 "이 폴더가 뭐 하는 곳인지" 알려 주는 안내 파일이야. raw 폴더를 열면 AI 가 가장 처음 읽게 되는 파일이라서, 관례대로 README(읽어 주세요)라는 이름을 붙여.||index.md 와 log.md 는 조금 뒤에 설명할게.': 'Let me build it. Along with the three parts, I\'ll make a few more files.||Inside the raw folder goes **README.md**, and inside the wiki folder go **index.md** and **log.md**.||**README.md** is a guide that explains "what this folder is for." It\'s the first file the AI reads when it opens the raw folder, so by convention it\'s called README ("read me").||I\'ll explain index.md and log.md in a bit.',
+  '이제 만들게. 세 가지에 더해서 몇 개를 같이 만들 거야.||raw 폴더 안엔 **README.md**, wiki 폴더 안엔 **index.md** 와 **log.md** 를 넣을 거야.||**README.md** 는 "이 폴더가 뭐 하는 곳인지" 알려 주는 안내 파일이야. 폴더 안내에는 관례대로 README(읽어 주세요)라는 이름을 붙여. AI 가 일하는 규칙은 AGENTS.md 에, raw 폴더 설명은 여기에 있는 거야.||index.md 와 log.md 는 조금 뒤에 설명할게.': 'Let me build it. Along with the three parts, I\'ll make a few more files.||Inside the raw folder goes **README.md**, and inside the wiki folder go **index.md** and **log.md**.||**README.md** is a guide that explains "what this folder is for." By convention, a folder\'s guide is called README ("read me"). The rules the AI works by are in AGENTS.md; what the raw folder is for is here.||I\'ll explain index.md and log.md in a bit.',
   '## 같이 만드는 파일': '## Files we make too',
-  '**README.md** — raw 폴더 안내. AI 가 가장 처음 읽음': '**README.md** — guide to the raw folder. The AI reads it first',
+  '**README.md** — raw 폴더가 뭐 하는 곳인지 안내': '**README.md** — explains what the raw folder is for',
   '만들기 전에 뭘 만들지 보여 주는 창이 뜰 거야.||"raw > README.md" 는 raw 폴더 안에 README.md 파일이 생긴다는 뜻이야. 목록을 확인하고 괜찮으면 "만들기" 버튼을 눌러 줘.': 'A window will pop up showing what I\'m about to make.||"raw > README.md" means a README.md file will be created inside the raw folder. Check the list, and if it looks good, click the "Create" button.',
   '창에서 "만들기"를 눌러야 폴더가 생겨.': 'The folders appear once you click "Create" in the window.',
   'raw 폴더': 'raw folder',
@@ -2374,7 +2958,7 @@ module.exports = {
   '1. 목차(index.md) 보기': '1. Check the contents (index.md)',
   '2. 관련 노트 읽기': '2. Read related notes',
   '3. **출처** 달아 답하기': '3. Answer with **sources**',
-  '지금은 연습이라 질문 세 개에 대한 답을 raw 폴더의 재료를 바탕으로 미리 기록해 뒀어. 하나씩 눌러 보고, 다 봤으면 "넘어가기" 버튼을 눌러 줘.||마음에 드는 답이 있으면 "위키에 저장"도 눌러 봐.': 'Since this is practice, I\'ve written down answers to three questions ahead of time, based on the ingredients in the raw folder. Click each one, and when you\'re done, click the "Move on" button.||If you like an answer, try clicking "Save to wiki" too.',
+  '지금은 연습이라 질문 세 개에 대한 답을 raw 폴더의 재료를 바탕으로 미리 기록해 뒀어. 하나씩 눌러 보고, 다 봤으면 맨 아래 버튼을 눌러 줘.||세 질문 중 하나는 위키가 아직 모르는 거야. 그럴 때 AI 가 어떻게 답하는지도 봐.||마음에 드는 답이 있으면 "위키에 저장"도 눌러 봐.': 'Since this is practice, I\'ve written down answers to three questions ahead of time, based on the ingredients in the raw folder. Click each one, and when you\'re done, click the button at the bottom.||One of the three is something the wiki doesn\'t know yet. See how the AI answers then.||If you like an answer, try clicking "Save to wiki" too.',
   '저장한 답은 wiki 폴더 안 답변 폴더(answers)에 들어가.||좋은 답을 이렇게 위키에 다시 넣어 두면, 다음에 물어볼 때 AI 가 그 답까지 같이 읽어. 쓸수록 위키가 좋아지는 이유야.||실제로 할 땐 AI 한테 "이 답 위키에 저장해 줘"라고 말하면 돼.': 'Saved answers go into the answers folder (answers) inside the wiki folder.||When you put good answers back into the wiki like this, the AI reads them too the next time you ask. That\'s why the wiki gets better the more you use it.||For real, just tell the AI "Save this answer to the wiki."',
   '좋은 답 → **답변 폴더(answers)** 에 저장 → 다음 답이 좋아짐': 'Good answer → save to **answers folder (answers)** → better next answer',
   '잘 물어보는 요령': 'Tips for asking well',
@@ -2385,7 +2969,7 @@ module.exports = {
   '3) "기록에 없으면 없다고"': '3) "If it\'s not in my notes, say so"',
   '위키 청소 — lint': 'Wiki cleanup — lint',
   '이번 시간엔 재료(raw 폴더 속 파일)를 하나 더 요리(ingest)한 다음, 노트가 쌓이면 생기는 문제를 AI 가 찾아 알려 주고, 사용자가 좋다고 하면 고치는 작업(lint)을 볼 거야.': 'This time we\'ll cook (ingest) one more ingredient, then watch the AI find the problems that show up as notes pile up, report them to you, and fix them once you say OK (lint).',
-  '재료(raw 폴더 속 파일)를 하나 더 넣고 요리(ingest)해 보자. 이번 건 "AI 한테 시키는 법"에 대한 글이야.||이번에도 확인 창이 두 번 뜰 거야. 재료(raw 폴더 속 파일) 넣기 한 번, 요리(ingest) 한 번. 둘 다 "만들기"를 눌러 줘.': 'Let\'s add one more ingredient and cook (ingest) it. This one is a piece on "How to make the AI do it."||The confirmation window will pop up twice again: once to add the ingredient, once to cook (ingest). Click "Create" both times.',
+  '재료(raw 폴더 속 파일)를 하나 더 넣고 요리(ingest)해 보자. 이번 건 "AI 한테 시키는 법"에 대한 글이야. 지난 시간에 위키가 "없어"라고 했던 바로 그 내용이지.||이번에도 확인 창이 두 번 뜰 거야. 재료(raw 폴더 속 파일) 넣기 한 번, 요리(ingest) 한 번. 둘 다 "만들기"를 눌러 줘.': 'Let\'s add one more ingredient and cook (ingest) it. This one is a piece on "How to make the AI do it," exactly what the wiki said it didn\'t have last time.||The confirmation window will pop up twice again: once to add the ingredient, once to cook (ingest). Click "Create" both times.',
   '재료(raw 폴더 속 파일)가 쌓이면 꼭 생기는 문제가 세 가지 있어.||1. 글마다 말이 달라. 한 글은 "하루 세 줄", 다른 글은 "하루 한 줄" 하는 식으로. 새 재료(raw 폴더 속 파일)와 안 맞게 낡아 버린 내용도 생겨.||2. 다른 노트 어디에서도 링크되지 않은 노트가 생겨. 이런 노트를 **고아 노트**라고 해.||3. 여러 노트에서 말은 나오는데, 정작 그 개념을 설명하는 노트는 없어.': 'As ingredients pile up, three problems always show up.||1. Pieces say different things. One says "three lines a day," another says "one line a day." Some content also goes stale and no longer fits newer ingredients.||2. Some notes aren\'t linked from any other note. These are called **orphan notes**.||3. A term comes up in several notes, but there\'s no note that actually explains that concept.',
   '## 쌓이면 생기는 문제': '## Problems as notes pile up',
   '1. 어긋난 말 · 낡은 내용': '1. Mismatched wording · stale content',
@@ -2422,7 +3006,7 @@ module.exports = {
   'AI 가 노트 쓰는 방식을 바꾸고 싶으면?': 'What if you want to change how the AI writes notes?',
   'AGENTS.md 에 규칙을 적는다': 'Write a rule in AGENTS.md',
   '노트를 하나씩 직접 고친다': 'Edit the notes yourself, one by one',
-  '맞아. 규칙 한 줄이 모든 노트에 적용돼.': 'Right. One rule line applies to every note.',
+  '맞아. 새 노트엔 바로 적용되고, 있던 노트는 "다시 정리해 줘" 하면 돼.': 'Right. New notes follow it right away; for existing ones, just ask the AI to re-tidy them.',
   'wiki 노트는 AI 만 고치는 거고, 하나씩 고치다 보면 금방 지쳐. 다시 골라 봐.': 'Only the AI edits wiki notes, and fixing them one by one wears you out fast. Try again.',
   '수료 — 네 재료를 실제 AI 로': 'Graduation — your ingredient, a real AI',
   '마지막 시간이야. 지금까지는 내가 재현해서 보여 준 결과를 봤는데, 이번엔 네가 평소 쓰는 AI 로 네 재료(raw 폴더 속 파일) 하나를 직접 요리(ingest)해 볼 거야. 끝나면 수료야.': 'This is the last lesson. So far you\'ve seen results I replayed for you. This time you\'ll cook (ingest) one of your own ingredients (a file in the raw folder) yourself, with the AI you normally use. After that, you graduate.',
@@ -2434,12 +3018,12 @@ module.exports = {
   '## 실제 AI 로 요리': '## Cooking with a real AI',
   '클로드 앱에 폴더 연결 / 복사 · 붙여넣기': 'Connect the folder in the Claude app / copy & paste',
   '재료 하나 넣기': 'Add one ingredient',
-  'raw 폴더에 **네 글 하나**를 넣어 줘. 이게 네 첫 재료(raw 폴더 속 파일)야. 방법은 편한 걸로 골라.\n\n1. 볼트에 있는 네 노트 하나를 파일 탐색기에서 raw 폴더 위로 끌어다 놓기 (원래 있던 자리에선 옮겨져). 옵시디언 사용법 기초 과정(A1)에서 만든 "오늘 알게 된 것" 노트도 좋아.\n2. raw 폴더를 오른쪽 클릭해서 새 노트를 만들고, 오늘 있었던 일 세 줄 기록하기\n3. Web Clipper 로 기사 하나 저장하기\n\n고르기 어려우면 그냥 기다려. 조금 있다가 내가 연습용 재료(raw 폴더 속 파일)를 대신 넣어 줄지 물어볼게.': 'Put **one piece of your own writing** into the raw folder. This is your first ingredient (a file in the raw folder). Pick whichever way is easiest.\n\n1. Drag one of your notes in the vault onto the raw folder in the File explorer (it moves out of its original spot). The "What I learned today" note from the Obsidian Basics course (A1) works great too.\n2. Right-click the raw folder, make a new note, and write three lines about your day\n3. Save an article with Web Clipper\n\nIf you can\'t decide, just wait. In a bit I\'ll ask if you want me to add a practice ingredient for you.',
+  'raw 폴더에 **네 글 하나**를 넣어 줘. 이게 네 첫 재료(raw 폴더 속 파일)야. 방법은 편한 걸로 골라.\n\n1. 볼트에 있는 네 노트 하나를 파일 탐색기에서 raw 폴더 위로 끌어다 놓기 (원래 있던 자리에선 옮겨져). 옵시디언 사용법 기초 과정(A1)에서 만든 "오늘 알게 된 것" 노트도 좋아.\n2. raw 폴더를 오른쪽 클릭해서 새 노트를 만들고, 오늘 있었던 일 세 줄 기록하기\n3. Web Clipper 로 기사 하나 저장하기\n\n고르기 어려우면 "지금 할 일" 칸의 **대신 해 줘**를 눌러. 연습용 재료(raw 폴더 속 파일)를 내가 넣어 줄게.': 'Put **one piece of your own writing** into the raw folder. This is your first ingredient (a file in the raw folder). Pick whichever way is easiest.\n\n1. Drag one of your notes in the vault onto the raw folder in the File explorer (it moves out of its original spot). The "What I learned today" note from the Obsidian Basics course (A1) works great too.\n2. Right-click the raw folder, make a new note, and write three lines about your day\n3. Save an article with Web Clipper\n\nIf you can\'t decide, click **Do it for me** in the "To do now" box and I\'ll add a practice ingredient for you.',
   '먼저 raw 폴더에 사용자 글 하나 넣기': 'First, put one piece of your writing into raw',
   '**AI 에게** — "AGENTS.md 읽고 raw 의 새 재료 ingest 해 줘"': '**To the AI** — "Read AGENTS.md and ingest the new ingredients in raw"',
   '노트 하나를 파일 탐색기에서 이 raw 폴더 위로 끌어다 놓으면 돼.': 'Just drag a note from the File explorer onto this raw folder.',
   '# 내 첫 재료\n\n- 위키 정리는 AI 한테 맡기면 된다\n- 저장만 하면 잊는다\n- 매일 세 줄이면 된다\n': '# My first ingredient\n\n- Leave organizing the wiki to the AI\n- If I only save things, I forget them\n- Three lines a day is enough\n',
-  'AI 가 다 쓰면 wiki 폴더에 새 노트가 생겨. 아직이면 AI 창을 한번 확인해 봐.': 'When the AI finishes writing, new notes will appear in the wiki folder. If nothing\'s there yet, check the AI window.',
+  'AI 가 다 쓰면 wiki 폴더에 새 노트가 생기거나 있던 노트가 바뀌어. 아직이면 AI 창을 한번 확인해 봐.': 'When the AI finishes writing, notes in the wiki folder will appear or change. If nothing\'s there yet, check the AI window.',
   '네 재료(raw 폴더 속 파일)로, 네 AI 가 만든 첫 노트가 생겼어. 수료 축하해!': 'Your first note, made by your AI from your own ingredient. Congrats on graduating!',
   '앞으로 할 일': 'What\'s next',
   '1. **매일 세 줄**: raw 폴더에 오늘 한 일, 알게 된 것, 메모. 형식은 상관없어.\n2. **일주일에 한 번 요리(ingest)**: 요일을 정해 둬. "생각날 때 하지" 하면 잘 안 하게 돼.\n3. **처음엔 재료를 하나씩**: 재료(raw 폴더 속 파일)를 한꺼번에 몰아넣지 말고, 하나 요리할 때마다 AI 가 쓴 노트를 훑어봐. 마음에 안 들면 AGENTS.md 에 규칙을 더하면 돼.\n4. **이번 달 안에 한 번 꺼내 쓰기**: 한 주 정리를 부탁하든, "그때 왜 그렇게 했더라"를 물어보든. 한 번 해 보면 왜 기록하는지 실감이 나.': '1. **Three lines a day**: in the raw folder, what you did today, what you learned, any notes. Any format is fine.\n2. **Cook (ingest) once a week**: pick a day. "I\'ll do it when I remember" usually means you won\'t.\n3. **One ingredient at a time at first**: don\'t dump in a pile of ingredients at once. Each time you cook one, skim the notes the AI wrote. If you don\'t like them, add a rule to AGENTS.md.\n4. **Get something back at least once this month**: ask for a recap of your week, or ask "why did I do it that way back then?" Once you try it, you\'ll really feel why you keep a record.',
@@ -2449,7 +3033,7 @@ module.exports = {
   '3. 처음엔 재료를 하나씩': '3. One ingredient at a time at first',
   '4. 한 달에 한 번 꺼내 쓰기': '4. Get something back once a month',
   '다음에 쓸 도구': 'Tools to use next',
-  '이 연습 폴더를 그대로 계속 써도 되고, 더 본격적인 도구로 옮겨 가도 돼.\n\n1. **Karpathy LLM Wiki 플러그인**: 카파시의 LLM Wiki 아이디어를 구현한 커뮤니티 플러그인이야. 이름에 카파시가 들어가지만 카파시가 직접 만든 건 아니야. 옵시디언 설정의 커뮤니티 플러그인에서 설치할 수 있어. 위키 폴더를 이 연습 폴더의 `wiki` 로 지정하면 지금까지 만든 노트에 이어서 쓸 수 있어.\n2. **클로드 데스크톱 앱**: 볼트 폴더를 연결해 두면 "ingest 해 줘" 한마디로 요리(ingest)할 수 있어.\n\n나는 화면 아래에 계속 있을게. 가끔 "오늘 세 줄 기록했어?" 하고 물어볼 거야.': 'You can keep using this practice folder as is, or move on to more full-fledged tools.\n\n1. **Karpathy LLM Wiki plugin**: a community plugin that implements Karpathy\'s LLM Wiki idea. Karpathy\'s name is in the title, but it wasn\'t made by Karpathy. Install it from Community plugins in Obsidian\'s Settings. Set its wiki folder to this practice folder\'s `wiki` and you can pick up right where your notes left off.\n2. **Claude desktop app**: connect your vault folder, and just saying "Run ingest" is enough to cook (ingest).\n\nI\'ll stay at the bottom of your screen. Every now and then I\'ll ask, "Did you write your three lines today?"',
+  '이 연습 폴더를 그대로 계속 써도 되고, 더 본격적인 도구로 옮겨 가도 돼.\n\n1. **Karpathy LLM Wiki 플러그인**: 카파시의 LLM Wiki 아이디어를 구현한 커뮤니티 플러그인이야. 이름에 카파시가 들어가지만 카파시가 직접 만든 건 아니야. 옵시디언 설정의 커뮤니티 플러그인에서 설치할 수 있어. 위키 폴더를 이 연습 폴더의 `wiki` 로 지정하면 지금까지 만든 노트에 이어서 쓸 수 있어.\n2. **클로드 데스크톱 앱**: 볼트 폴더를 연결해 두면 "ingest 해 줘" 한마디로 요리(ingest)할 수 있어.\n\n어떤 길로 가든, 진행 지도의 **내 위키** 칸에서 요리하기 · 물어보기 · 청소를 바로 시작할 수 있어.\n\n나는 화면 아래에 계속 있을게. 가끔 "오늘 세 줄 기록했어?" 하고 물어볼 거야.': 'You can keep using this practice folder as is, or move on to more full-fledged tools.\n\n1. **Karpathy LLM Wiki plugin**: a community plugin that implements Karpathy\'s LLM Wiki idea. Karpathy\'s name is in the title, but it wasn\'t made by Karpathy. Install it from Community plugins in Obsidian\'s Settings. Set its wiki folder to this practice folder\'s `wiki` and you can pick up right where your notes left off.\n2. **Claude desktop app**: connect your vault folder, and just saying "Run ingest" is enough to cook (ingest).\n\nWhichever way you go, the **My wiki** box in the course map lets you start cooking, asking or cleaning up right away.\n\nI\'ll stay at the bottom of your screen. Every now and then I\'ll ask, "Did you write your three lines today?"',
   '고마워': 'Thanks',
   '## 다음 도구': '## Next tools',
   '커뮤니티 플러그인 Karpathy LLM Wiki · 클로드 데스크톱 앱': 'Karpathy LLM Wiki community plugin · Claude desktop app',
@@ -2457,6 +3041,41 @@ module.exports = {
   '## 위키를 키우는 법': '## How to grow your wiki',
   '세 줄은 시작일 뿐': 'Three lines is just the start',
   '기록의 질 ↑ · 맥락(왜, 무슨 생각) ↑ → 위키가 **풍성해짐**': 'Record quality ↑ · context (why, what you thought) ↑ → a **richer** wiki',
+  // ── 14차 ──
+  '옵시디언은 써 본 적 있어?': 'Have you used Obsidian before?',
+  '처음이야': 'First time',
+  '써 봤어': 'I have',
+  '그럼 앞부분(A)은 건너뛰어도 돼. 노트, 마크다운, 링크, 그래프 뷰를 다루는 부분이야.||건너뛰면 뒷부분에서 쓸 연습 노트 몇 개만 내가 만들어 둘게. 바로 위키 만들기로 갈까?': 'Then you can skip part A. It covers notes, Markdown, links and graph view.||If you skip it, I\'ll just make the few practice notes part B needs. Go straight to building the wiki?',
+  '위키로 바로 갈래': 'Straight to the wiki',
+  '기초부터 볼래': 'Start with the basics',
+  '괜찮아. 처음부터 하나씩 같이 해 보자.': 'No problem. We\'ll take it one step at a time from the beginning.',
+  '"오늘 알게 된 것" 노트에 세 줄 적기': 'Write three lines in "What I learned today"',
+  '연습장에 "# 제목" 한 줄 쓰기': 'Type one "# heading" line in Scratchpad',
+  '연습장에 "- 목록" 한 줄 쓰기': 'Type one "- list" line in Scratchpad',
+  '아무 단어나 별표 두 개로 감싸기': 'Wrap any word in two asterisks',
+  '고양이 노트에 [[츄르]] 링크 걸기': 'Link [[Churu]] in the Cat note',
+  'AGENTS.md 열어 보기': 'Open AGENTS.md',
+  '"개인 위키" 노트 열기': 'Open the "Personal wiki" note',
+  '노트가 많아서 점이 빽빽하지? 연습 폴더만 볼 수도 있어.||그래프 뷰 오른쪽 위의 톱니바퀴를 누르고, **필터** 칸의 검색창에 `path:"{root}"` 라고 쓰면 돼. 지우면 다시 전부 보여.': 'Lots of notes, so the dots are crowded, right? You can show just the practice folder.||Click the gear at the top right of graph view, and type `path:"{root}"` in the search box under **Filters**. Clear it to see everything again.',
+  '재료 하나를 요리(ingest)하면 어떻게 될까?': 'What happens when you cook (ingest) one ingredient?',
+  'wiki 에 노트 여러 개가 생기거나 바뀐다': 'Several wiki notes appear or change',
+  '재료가 wiki 폴더로 옮겨진다': 'The ingredient moves to the wiki folder',
+  '맞아. 재료(raw 폴더 속 파일)는 그대로 있고, 정리한 노트가 wiki 에 생겨.': 'Right. The ingredient (a file in the raw folder) stays put, and the organized notes go into wiki.',
+  '재료(raw 폴더 속 파일)는 raw 폴더에 그대로 있어. AI 는 읽기만 하거든. 다시 골라 봐.': 'The ingredient (a file in the raw folder) stays in raw. The AI only reads it. Try again.',
+  '채팅에 파일을 올려 묻는 것과 LLM Wiki 의 가장 큰 차이는?': 'What is the biggest difference between uploading files to a chat and an LLM Wiki?',
+  '정리한 결과가 노트로 쌓인다': 'Organized results build up as notes',
+  'AI 가 더 빨리 답한다': 'The AI answers faster',
+  '맞아. 새 재료(raw 폴더 속 파일)가 들어올 때마다 옛 노트도 같이 좋아져.': 'Right. Every new ingredient (a file in the raw folder) makes the old notes better too.',
+  '빠르기 얘기가 아니야. 대화가 끝난 뒤에 무엇이 남는지 떠올려 봐.': 'It isn\'t about speed. Think about what is left after the chat ends.',
+  'AI 가 "위키에 없어"라고 답하면 어떻게 할까?': 'The AI says "the wiki doesn\'t have it." What do you do?',
+  '그 내용이 담긴 재료를 넣고 요리한다': 'Add an ingredient that covers it and cook it',
+  'AI 에게 아는 대로 채워 달라고 한다': 'Ask the AI to fill it in from what it knows',
+  '맞아. 위키에 없다는 건 재료(raw 폴더 속 파일)가 없다는 뜻이야. 넣고 요리(ingest)하면 그때부터 답할 수 있어.': 'Right. If the wiki doesn\'t have it, the ingredient (a file in the raw folder) is missing. Add it, cook (ingest) it, and it can answer from then on.',
+  '근거 없는 내용이 위키에 섞이면, 나중에 뭐가 네 기록인지 알 수 없게 돼. 다시 골라 봐.': 'If things without a source get mixed in, you won\'t be able to tell which part is your own record. Try again.',
+  'raw 폴더에 네 글 하나 넣기': 'Put one piece of your writing in the raw folder',
+  'AI 가 wiki 에 노트를 쓸 때까지 기다리기': 'Wait for the AI to write notes in wiki',
+  '막혔어': 'I\'m stuck',
+  'AI 가 아직이야? 막힌 데가 있으면 같이 풀어 보자.': 'Is the AI still not done? If something is stuck, let\'s sort it out.',
 };
 
 };
@@ -2514,7 +3133,7 @@ const NOTES = {
     ['2. 모은다고 아는 건', '2. **수집가의 오류** — 모으기 ≠ 알기'],
     ['3. 금방 잊힌다', '3. **망각 곡선** — 몇 시간 안에 가장 많이 잊음 → 그날 기록'],
     ['4. 정리하다 지친다', '4. 정리가 멈추는 이유 — **관리**(분류 · 연결 · 고치기)가 힘들어서'],
-    ['5. 그 관리를', ['## 해결: LLM Wiki', '**LLM Wiki** — 관리는 AI, 사용자는 넣고 읽기']],
+    ['5. 그 관리를', ['## 해결: LLM Wiki', '**LLM Wiki** — 관리는 AI, 사용자는 재료 고르고 묻기']],
     ['5. LLM Wiki 가 뭐냐면', ['카파시(Andrej Karpathy)가 2026년 4월에 소개', '**핵심** — 정리한 결과가 쌓인다 (관리는 AI)', '**AI 가 읽을 거리** — 사용자의 일 · 맥락 기록']],
     ['여기서 말 하나를 정해 두자.', ['## 말 정하기', '**재료** — raw 폴더 속 파일 (AI 가 읽고 정리할 원래 글)']],
     ['여기에 오늘 알게 된 거나', ['## 매일 할 일', '**세 줄** — 한 일 · 알게 된 것 · 메모']],
@@ -2547,7 +3166,7 @@ const NOTES = {
   ],
   B0: [
     ['raw · wiki · AGENTS.md', ['## 위키를 이루는 세 가지', '1. **raw 폴더** — 사용자가 재료를 넣는 곳. AI 는 읽기만', '2. **wiki 폴더** — AI 만 고치는 노트', '3. **AGENTS.md** — AI 규칙 파일 (AI 가 먼저 읽음)']],
-    ['이제 만들게.', ['## 같이 만드는 파일', '**README.md** — raw 폴더 안내. AI 가 가장 처음 읽음']],
+    ['이제 만들게.', ['## 같이 만드는 파일', '**README.md** — raw 폴더가 뭐 하는 곳인지 안내']],
     ['**index.md** 는 wiki 에', ['**index.md** — 목차', '**log.md** — 작업 기록 (AI 가 덧붙이기만)']],
     ['천천히 읽어 봐.', 'AI 일하는 방식 바꾸기 → AGENTS.md 만 고치기'],
   ],
@@ -2640,13 +3259,8 @@ module.exports = {
   '만남, 그리고 화면 둘러보기': '初次见面，看看界面',
   '첫 시간이야. 인사하고, 옵시디언 화면이 어떻게 생겼는지 같이 둘러본 다음 연습용 폴더를 하나 만들 거야.': '第一节课。我们先打个招呼，一起看看 Obsidian 的界面长什么样，然后建一个练习用的文件夹。',
   '안녕! 나는 이 수업을 맡은 고양이야.||이름은 아직 없어. 같이 하다가 좋은 이름이 떠오르면 지어 줘.': '你好！我是负责这门课的猫。||我还没有名字。一起学的时候想到好名字，就帮我起一个吧。',
-  '"AI 가 알아서 정리해 주는 위키" 얘기 듣고 왔지?': '你是听说了“AI 自动帮你整理的维基”才来的吧？',
-  '응, SNS 에서 봤어': '嗯，在社交媒体上看到的',
-  '그냥 궁금해서': '就是好奇',
-  '나도 그거 보고 해 보고 싶었는데, 막상 어디서부터 해야 할지 모르겠더라.||그래서 처음부터 하나씩 같이 해 보려고.': '我也是看到那个就想试试，可真要动手，又不知道从哪儿开始。||所以我们从头开始，一步一步一起来。',
-  '궁금해서 왔으면 충분해.||처음부터 하나씩 같이 해 보자.': '好奇就够了。||我们从头开始，一步一步一起来。',
   '수업은 두 부분이야.||앞부분(A)은 옵시디언 기본 사용법이고, 뒷부분(B)은 AI 가 정리해 주는 위키를 실제로 만들어 보는 거야. 레슨 하나는 5분 안팎이야.': '课程分两部分。||前半部分（A）是 Obsidian 的基本用法，后半部分（B）是亲手做一个由 AI 帮你整理的维基。每节课大约 5 分钟。',
-  '말풍선 보는 법부터 알려 줄게.||내 말은 네가 넘기기 전까지 그대로 있어. 다 읽었으면 말풍선을 한 번 누르면 다음 말로 넘어가.||지나간 말을 다시 보고 싶으면 왼쪽 아래 "← 이전"을 누르면 돼. 지금 한번 눌러 봐도 좋아.': '先教你怎么看对话气泡。||在你翻页之前，我的话会一直停在这里。读完了就点一下气泡，翻到下一句。||想回看前面的话，点左下角的“← 上一句”就行。现在点一下试试也可以。',
+  '말풍선 보는 법부터 알려 줄게.||내 말은 네가 넘기기 전까지 그대로 있어. 다 읽었으면 말풍선을 한 번 누르면 다음 말로 넘어가.||지나간 말을 다시 보고 싶으면 왼쪽 아래 "← 이전"을 누르면 돼. 지금 한번 눌러 봐도 좋아.||직접 해 볼 게 있으면 내 머리 위에 **"지금 할 일"** 칸이 떠. 막히면 거기서 힌트를 보거나 "대신 해 줘"를 누르면 돼.': '先教你怎么看对话气泡。||在你翻页之前，我的话会一直停在这里。读完了就点一下气泡，翻到下一句。||想回看前面的话，点左下角的“← 上一句”就行。现在点一下试试也可以。||有需要你动手的事时，我头上会出现**“现在要做”**框。卡住了就在那里看提示，或者点“帮我做”。',
   '이제 옵시디언 화면을 같이 둘러보자. 처음엔 세 군데만 알면 돼. 하나씩 깜빡이는 테두리로 짚어 줄게.': '现在一起看看 Obsidian 的界面。一开始只要认识三个地方就够了。我会用闪烁的边框一个一个指给你看。',
   '파일 탐색기': '文件列表',
   '1. 왼쪽 칸은 **파일 탐색기**야.||지금 옵시디언이 열고 있는 폴더 안의 폴더와 노트가 여기 목록으로 다 나와. 노트를 열 때도 여기서 이름을 클릭하면 돼.': '1. 左边这一栏是**文件列表**。||Obsidian 当前打开的文件夹里，所有的文件夹和笔记都会列在这里。想打开笔记，也是在这里点它的名字。',
@@ -2655,7 +3269,7 @@ module.exports = {
   '3. 가운데 넓은 곳은 노트를 열어서 읽고 쓰는 화면이야.||노트를 여러 개 열면 위쪽에 탭으로 쌓여. 웹 브라우저 탭이랑 똑같아.': '3. 中间宽宽的区域，是打开笔记、阅读和书写的地方。||打开多篇笔记时，它们会在上方排成标签页，和浏览器的标签页一样。',
   '하나만 더. 옵시디언이 열고 있는 이 폴더 전체를 **볼트(vault)**라고 불러. 한국어 화면에선 "보관함"이라고 나와.||볼트가 정확히 뭔지는 A2 에서 직접 확인해 볼 거야.': '还有一件事。Obsidian 打开的这整个文件夹，叫作**仓库（vault）**，中文界面上显示的就是“仓库”。||仓库到底是什么，我们在 A2 里亲眼看看。',
   '이제 연습할 폴더를 만들자.||볼트 안에 폴더를 하나 새로 만들고, 수업에서 하는 건 전부 그 안에서만 해. 네가 원래 갖고 있던 노트는 건드리지 않아.': '现在来建练习用的文件夹。||在仓库里新建一个文件夹，上课做的所有事都只在这个文件夹里进行。你原来的笔记，我一概不碰。',
-  '"{root}" 라는 폴더를 만들어도 될까?': '可以建一个叫“{root}”的文件夹吗？',
+  '이제 "{root}" 폴더를 만들어도 될까?': '可以建一个叫“{root}”的文件夹吗？',
   '응, 만들어': '好，建吧',
   '잠깐만': '等一下',
   '알았어. 준비되면 맨 왼쪽 아이콘 줄에서 고양이 아이콘을 눌러 줘. 거기서부터 이어서 할게.': '好的。准备好了就点最左边图标栏里的猫图标，我们从这里接着来。',
@@ -2686,11 +3300,11 @@ module.exports = {
   '4. 정리가 멈추는 이유 — **관리**(분류 · 연결 · 고치기)가 힘들어서': '4. 整理停下来的原因 — **维护**（分类 · 连接 · 修改）太累',
   '5. 그 관리를 AI 한테 맡기면 된다는 걸 알았어.||사용자는 재료를 고르고 방향을 정하고 질문하고, 분류하고 잇고 요약하는 건 AI 가 하는 거야.': '5. 后来我发现，可以把这些维护交给 AI。||你负责挑选材料、定方向、提问，分类、连接、总结都由 AI 来做。',
   '## 해결: LLM Wiki': '## 解决办法：LLM Wiki',
-  '**LLM Wiki** — 관리는 AI, 사용자는 넣고 읽기': '**LLM Wiki** — 维护交给 AI，你只管放进去和读',
+  '**LLM Wiki** — 관리는 AI, 사용자는 재료 고르고 묻기': '**LLM Wiki** — 维护交给 AI，你负责挑食材和提问',
   '5. LLM Wiki 가 뭐냐면': '5. LLM Wiki 是什么',
   'AI 가 관리해 주는 개인 위키를 **LLM Wiki** 라고 해. LLM 은 ChatGPT 나 클로드 같은 AI 를 가리키는 말이야. 2026년 4월에 AI 연구자 **안드레 카파시(Andrej Karpathy)**가 이 방법을 글로 소개하면서 널리 알려졌어.\n\n카파시 글의 핵심은 **정리한 결과가 쌓인다**는 거야. AI 가 질문에 답하고 끝나는 게 아니라, 정리한 내용을 위키에 노트로 남기고 새 글이 들어올 때마다 고쳐 나가. 사람이 하다 지치던 관리를 AI 가 맡는 거지.\n\n여기에 이 수업이 하나 덧붙이고 싶은 게 있어. 위키가 쓸모 있으려면 **AI 가 읽을 거리**가 있어야 해. 사용자가 평소에 어떤 식으로 일하는지, 어떤 일을 왜 그렇게 정했는지 같은 **사용자의 일과 맥락에 대한 기록**이 쌓여야 AI 가 사용자에게 맞는 답을 줄 수 있어. AI 답이 뻔하게 느껴지는 건 대개 읽을 기록이 없어서야.': '由 AI 来维护的个人维基，叫作 **LLM Wiki**。LLM 指的是 ChatGPT、Claude 这类 AI。2026 年 4 月，AI 研究者 **安德烈·卡帕西（Andrej Karpathy）**写文章介绍了这个方法，它也因此广为人知。\n\n卡帕西这篇文章的核心是：**整理的结果会积累下来**。AI 不是回答完问题就结束，而是把整理好的内容作为笔记留在维基里，每有新文章进来就接着修改。以前让人做到累、做到放弃的维护工作，交给 AI 来做。\n\n在这之上，这门课还想补充一点：维基要有用，就得**有东西给 AI 读**。你平时怎么工作、某件事为什么那样决定，这些**关于你的工作和背景的记录**积累下来，AI 才能给出适合你的回答。AI 的回答让人觉得空泛，多半是因为没有关于你的记录可读。',
   '사용자': '你',
-  '글을 넣고, 읽는다': '放进内容，阅读',
+  '재료 고르기 · 질문하기': '挑食材 · 提问',
   'AI': 'AI',
   '분류 · 연결 · 요약': '分类 · 连接 · 总结',
   '알았어': '知道了',
@@ -2724,7 +3338,7 @@ module.exports = {
   '맞아. 정리는 AI 가 할 일이야.': '对。整理是 AI 的活儿。',
   '그건 4번 얘기에서 일주일 만에 지친 방법이야. 다시 골라 봐.': '那是第 4 个故事里一周就累垮的方法。再选一次吧。',
   '옵시디언 노트는 그냥 파일이다': 'Obsidian 笔记就是普通文件',
-  '이번 시간엔 옵시디언이 어떤 앱인지 알아보고, 아까 쓴 노트가 네 컴퓨터에 진짜 파일로 저장돼 있는지 윈도우 폴더 창에서 직접 확인해 볼 거야.': '这节课我们来了解 Obsidian 是个什么样的应用，再到 Windows 的文件夹窗口里亲眼确认：刚才写的笔记，是不是真的作为文件存在你的电脑上。',
+  '이번 시간엔 옵시디언이 어떤 앱인지 알아보고, 아까 쓴 노트가 네 컴퓨터에 진짜 파일로 저장돼 있는지 {folderWindow}에서 직접 확인해 볼 거야.': '这节课我们来了解 Obsidian 是个什么样的应用，再到 {folderWindow}里亲眼确认：刚才写的笔记，是不是真的作为文件存在你的电脑上。',
   '옵시디언이 어떤 앱인지부터 말해 줄게.||옵시디언은 컴퓨터에 있는 폴더 하나를 열어서, 그 안의 글 파일을 보기 좋게 보여 주고 고칠 수 있게 해 주는 앱이야.': '先说说 Obsidian 是什么样的应用。||Obsidian 会打开电脑里的一个文件夹，把里面的文本文件好看地显示出来，还能让你修改。',
   '## 옵시디언': '## Obsidian',
   '컴퓨터의 **폴더를 열어 보여 주는 앱**': '把电脑里的**文件夹打开并显示出来的应用**',
@@ -2734,12 +3348,12 @@ module.exports = {
   '**볼트**(보관함) — 옵시디언이 여는 폴더': '**仓库**（vault） — Obsidian 打开的文件夹',
   '**노트** — 볼트 안의 `.md` 파일 하나': '**笔记** — 仓库里的一个 `.md` 文件',
   '서버 · 회원가입 없음 → 파일은 사용자 것': '没有服务器 · 无需注册 → 文件归你所有',
-  '직접 확인해 보자. 아까 쓴 "오늘 알게 된 것" 노트를 윈도우 폴더 창에서 열어 볼게.': '来亲眼确认一下。我把刚才写的“今天学到的”笔记，在 Windows 的文件夹窗口里打开给你看。',
+  '직접 확인해 보자. 아까 쓴 "오늘 알게 된 것" 노트를 {folderWindow}에서 열어 볼게.': '来亲眼确认一下。我把刚才写的“今天学到的”笔记，在 {folderWindow}里打开给你看。',
   '오늘 알게 된 것': '今天学到的',
   '혼자 할 땐 이렇게 해. 파일 탐색기에서 노트 이름 위에 마우스를 두고 **오른쪽 버튼**을 누르면 메뉴가 떠.||거기서 **"폴더에서 보기"**를 고르면 돼. 맥에선 "Finder에서 보기"라고 나와.||이번엔 내가 대신 열어 줄게.': '自己操作时这样做：在文件列表里把鼠标放在笔记名上，按**右键**，就会弹出菜单。||在菜单里选**“在系统资源管理器中显示”**就行。Mac 上显示的是“在 Finder 中显示”。||这次我替你打开。',
   '## 파일 위치 보기': '## 查看文件位置',
   '노트 **우클릭 → 폴더에서 보기**': '笔记 **右键 → 在系统资源管理器中显示**',
-  '윈도우 폴더 창이 하나 떴지? 그 안에 "오늘 알게 된 것.md" 파일이 있을 거야.||그 파일이 방금 네가 옵시디언에서 쓴 노트야. 확인했으면 옵시디언으로 돌아와서 눌러 줘.': '弹出了一个 Windows 文件夹窗口吧？里面应该有“今天学到的.md”这个文件。||这个文件就是你刚才在 Obsidian 里写的笔记。确认好了，就回到 Obsidian 点一下。',
+  '{folderWindow}이 하나 떴지? 그 안에 "오늘 알게 된 것.md" 파일이 있을 거야.||그 파일이 방금 네가 옵시디언에서 쓴 노트야. 확인했으면 옵시디언으로 돌아와서 눌러 줘.': '弹出了{folderWindow}吧？里面应该有“今天学到的.md”这个文件。||这个文件就是你刚才在 Obsidian 里写的笔记。确认好了，就回到 Obsidian 点一下。',
   '봤어': '看到了',
   '창이 안 떴어': '窗口没弹出来',
   '폴더 창이 옵시디언 뒤에 가려져 있을 수도 있어. 화면 아래 작업 표시줄을 한번 봐 줘.||그래도 없으면 나중에 노트 이름을 오른쪽 클릭해서 "폴더에서 보기"로 직접 열어 봐.': '文件夹窗口可能被 Obsidian 挡在后面了。看看屏幕下方的任务栏。||还是没有的话，以后可以右键点笔记名，用“在系统资源管理器中显示”自己打开。',
@@ -2751,7 +3365,7 @@ module.exports = {
   '컴퓨터 폴더 안의 파일 하나': '电脑文件夹里的一个文件',
   '옵시디언 서버에 올라간 글': '上传到 Obsidian 服务器的文字',
   '맞아. 그래서 사용자 것이고, AI 도 읽을 수 있어.': '对。所以它归你所有，AI 也能读。',
-  '옵시디언엔 서버가 없어. 방금 윈도우 폴더 창에서 파일을 봤잖아. 다시 골라 봐.': 'Obsidian 没有服务器。你刚才在 Windows 文件夹窗口里看到文件了吧。再选一次吧。',
+  '옵시디언엔 서버가 없어. 방금 {folderWindow}에서 파일을 봤잖아. 다시 골라 봐.': 'Obsidian 没有服务器。你刚才在 {folderWindow}里看到文件了吧。再选一次吧。',
   '마크다운 기호 세 개': '三个 Markdown 符号',
   '이번 시간엔 노트에 쓰는 마크다운 기호 세 개를 직접 쳐 보고, AI 가 왜 이 형식을 잘 읽는지 알아볼 거야.': '这节课我们亲手敲一敲笔记里用的三个 Markdown 符号，再看看为什么 AI 特别擅长读这种格式。',
   '옵시디언 노트는 **마크다운**이라는 방식으로 써.||글 앞뒤에 기호 몇 개를 붙여서 "여긴 제목", "여긴 목록" 하고 표시하는 방식이야. 아까 본 `.md` 가 마크다운 파일이라는 뜻이야.': 'Obsidian 笔记是用一种叫 **Markdown** 的方式来写的。||就是在文字前后加几个符号，标出“这里是标题”“这里是列表”。刚才看到的 `.md`，意思就是 Markdown 文件。',
@@ -2848,7 +3462,7 @@ module.exports = {
   'LLM Wiki 코스 첫 시간이야. 위키를 이루는 세 가지(raw 폴더 · wiki 폴더 · AGENTS.md)가 각각 뭘 하는지 알아보고, 연습 폴더 안에 직접 만들어 볼 거야.': '这是 LLM 维基课程的第一节课。我们来看看构成维基的三样东西（raw 文件夹 · wiki 文件夹 · AGENTS.md）各自是干什么的，然后在练习文件夹里亲手建出来。',
   '이제 진짜 위키를 만들어 보자.||생각보다 간단해. 폴더 두 개랑 파일 하나면 돼.': '现在来做一个真正的维基吧。||比你想的简单。两个文件夹加一个文件就够了。',
   'raw · wiki · AGENTS.md': 'raw · wiki · AGENTS.md',
-  '1. **raw 폴더**: 사용자가 재료(raw 폴더 속 파일)를 넣는 곳. 메모, 저장한 기사, 회의 기록 같은 걸 여기 넣어. raw 는 "가공하기 전"이라는 뜻이야. 그러니까 **AI 는 raw 폴더 속 파일은 절대 건드리지 않아.** 읽기만 해.\n\n2. **wiki 폴더**: wiki 폴더는 **AI 만 수정할 수 있어.** raw 폴더에 사용자가 넣어 둔 재료(raw 폴더 속 파일)에서 여러 인사이트를 뽑아 AI 가 wiki 폴더에 정리하는 거야. 요약, 개념 정리, 목차가 여기 생겨.\n\n3. **AGENTS.md**: AI 에게 주는 규칙 파일. "재료(raw 폴더 속 파일)를 이렇게 정리해 줘"라는 설명서야. AI 는 일을 시작하기 전에 이 파일부터 읽어.\n\nLLM Wiki 는 이 세 가지가 전부야.': '1. **raw 文件夹**：你放食材（raw 文件夹里的文件）的地方。笔记、收藏的文章、会议记录之类的都放这里。raw 的意思是“未加工的”。所以 **AI 绝不会动 raw 文件夹里的文件**。只会读。\n\n2. **wiki 文件夹**：wiki 文件夹**只有 AI 能修改**。AI 从你放进 raw 文件夹的食材（raw 文件夹里的文件）里提炼出各种见解，整理到 wiki 文件夹里。摘要、概念整理、目录都会出现在这里。\n\n3. **AGENTS.md**：给 AI 的规则文件，是一份“请这样整理食材（raw 文件夹里的文件）”的说明书。AI 开始干活前会先读这个文件。\n\nLLM 维基就这三样，没别的了。',
+  '1. **raw 폴더**: 사용자가 재료(raw 폴더 속 파일)를 넣는 곳. 메모, 저장한 기사, 회의 기록 같은 걸 여기 넣어. raw 는 "가공하기 전"이라는 뜻이야. 그러니까 **AI 는 raw 폴더 속 파일은 절대 건드리지 않아.** 읽기만 해.\n\n2. **wiki 폴더**: **AI 만 고치기로 약속한 곳**이야. 사용자는 읽기만 해. raw 폴더에 사용자가 넣어 둔 재료(raw 폴더 속 파일)에서 여러 인사이트를 뽑아 AI 가 wiki 폴더에 정리하는 거야. 요약, 개념 정리, 목차가 여기 생겨.\n\n3. **AGENTS.md**: AI 에게 주는 규칙 파일. "재료(raw 폴더 속 파일)를 이렇게 정리해 줘"라는 설명서야. AI 는 일을 시작하기 전에 이 파일부터 읽어.\n\nLLM Wiki 는 이 세 가지가 전부야.': '1. **raw 文件夹**：你放食材（raw 文件夹里的文件）的地方。笔记、收藏的文章、会议记录之类的都放这里。raw 的意思是“未加工的”。所以 **AI 绝不会动 raw 文件夹里的文件**。只会读。\n\n2. **wiki 文件夹**：约定好**只由 AI 来修改**的地方。你只负责读。AI 从你放进 raw 文件夹的食材（raw 文件夹里的文件）里提炼出各种见解，整理到 wiki 文件夹里。摘要、概念整理、目录都会出现在这里。\n\n3. **AGENTS.md**：给 AI 的规则文件，是一份“请这样整理食材（raw 文件夹里的文件）”的说明书。AI 开始干活前会先读这个文件。\n\nLLM 维基就这三样，没别的了。',
   '사용자가 재료를 넣는 곳': '你放食材的地方',
   'AI 만 고치는 노트': '只有 AI 修改的笔记',
   'AI 에게 주는 규칙': '给 AI 的规则',
@@ -2865,9 +3479,9 @@ module.exports = {
   '꼭 그렇진 않아. 요즘 AI 도구들이 폴더에서 이 이름의 파일을 먼저 찾아 읽는 경우가 많아서 이 이름을 쓰는 거야. 클로드 코드는 CLAUDE.md 라는 이름을 찾기도 해.\n\n이름보다 중요한 건 AI 에게 일을 시킬 때 "이 파일부터 읽어"라고 말해 주는 거야. 수업 끝나고 혼자 할 때도 매번 그렇게 하게 될 거야.': '不一定。现在很多 AI 工具会先在文件夹里找这个名字的文件来读，所以才用它。Claude Code 有时也会找叫 CLAUDE.md 的文件。\n\n比名字更重要的是，让 AI 干活时告诉它“先读这个文件”。课程结束后你自己用的时候，每次也都会这么做。',
   '원래 있던 노트는 괜찮아?': '我原来的笔记没事吧？',
   '응, 안 건드려. 이번에 만드는 건 전부 연습 폴더 안에 생겨.\n\n나중에 실제로 쓸 땐 이 연습 폴더를 그대로 키워도 되고, 다른 폴더에 같은 구조를 새로 만들어도 돼.': '没事，不会动它们。这次建的东西全都在练习文件夹里。\n\n以后真正用的时候，可以直接把这个练习文件夹慢慢养大，也可以在别的文件夹里重新搭一套同样的结构。',
-  '이제 만들게. 세 가지에 더해서 몇 개를 같이 만들 거야.||raw 폴더 안엔 **README.md**, wiki 폴더 안엔 **index.md** 와 **log.md** 를 넣을 거야.||**README.md** 는 "이 폴더가 뭐 하는 곳인지" 알려 주는 안내 파일이야. raw 폴더를 열면 AI 가 가장 처음 읽게 되는 파일이라서, 관례대로 README(읽어 주세요)라는 이름을 붙여.||index.md 와 log.md 는 조금 뒤에 설명할게.': '现在开始建了。除了这三样，还会顺手多建几个。||raw 文件夹里放 **README.md**，wiki 文件夹里放 **index.md** 和 **log.md**。||**README.md** 是告诉别人“这个文件夹是干什么的”的说明文件。打开 raw 文件夹时 AI 最先读的就是它，所以按惯例取名 README（请读我）。||index.md 和 log.md 等一下再讲。',
+  '이제 만들게. 세 가지에 더해서 몇 개를 같이 만들 거야.||raw 폴더 안엔 **README.md**, wiki 폴더 안엔 **index.md** 와 **log.md** 를 넣을 거야.||**README.md** 는 "이 폴더가 뭐 하는 곳인지" 알려 주는 안내 파일이야. 폴더 안내에는 관례대로 README(읽어 주세요)라는 이름을 붙여. AI 가 일하는 규칙은 AGENTS.md 에, raw 폴더 설명은 여기에 있는 거야.||index.md 와 log.md 는 조금 뒤에 설명할게.': '现在开始建了。除了这三样，还会顺手多建几个。||raw 文件夹里放 **README.md**，wiki 文件夹里放 **index.md** 和 **log.md**。||**README.md** 是告诉别人“这个文件夹是干什么的”的说明文件。文件夹的说明按惯例取名 README（请读我）。AI 工作的规则写在 AGENTS.md 里，raw 文件夹的说明写在这里。||index.md 和 log.md 等一下再讲。',
   '## 같이 만드는 파일': '## 一起建的文件',
-  '**README.md** — raw 폴더 안내. AI 가 가장 처음 읽음': '**README.md** — raw 文件夹说明。AI 最先读',
+  '**README.md** — raw 폴더가 뭐 하는 곳인지 안내': '**README.md** — 说明 raw 文件夹是干什么的',
   '만들기 전에 뭘 만들지 보여 주는 창이 뜰 거야.||"raw > README.md" 는 raw 폴더 안에 README.md 파일이 생긴다는 뜻이야. 목록을 확인하고 괜찮으면 "만들기" 버튼을 눌러 줘.': '建之前会弹出一个窗口，告诉你要建哪些东西。||“raw > README.md” 的意思是在 raw 文件夹里建一个 README.md 文件。看一下列表，没问题就点“创建”按钮。',
   '창에서 "만들기"를 눌러야 폴더가 생겨.': '要在窗口里点“创建”，文件夹才会建好。',
   'raw 폴더': 'raw 文件夹',
@@ -2992,7 +3606,7 @@ module.exports = {
   '1. 목차(index.md) 보기': '1. 看目录（index.md）',
   '2. 관련 노트 읽기': '2. 读相关笔记',
   '3. **출처** 달아 답하기': '3. 附上**出处**回答',
-  '지금은 연습이라 질문 세 개에 대한 답을 raw 폴더의 재료를 바탕으로 미리 기록해 뒀어. 하나씩 눌러 보고, 다 봤으면 "넘어가기" 버튼을 눌러 줘.||마음에 드는 답이 있으면 "위키에 저장"도 눌러 봐.': '现在是练习，所以我已经根据 raw 文件夹里的食材，提前写好了三个问题的回答。一个个点开看，看完就点“下一步”按钮。||有喜欢的回答，也可以点“保存到维基”。',
+  '지금은 연습이라 질문 세 개에 대한 답을 raw 폴더의 재료를 바탕으로 미리 기록해 뒀어. 하나씩 눌러 보고, 다 봤으면 맨 아래 버튼을 눌러 줘.||세 질문 중 하나는 위키가 아직 모르는 거야. 그럴 때 AI 가 어떻게 답하는지도 봐.||마음에 드는 답이 있으면 "위키에 저장"도 눌러 봐.': '现在是练习，所以我已经根据 raw 文件夹里的食材，提前写好了三个问题的回答。一个个点开看，看完就点最下面的按钮。||三个问题里有一个是维基还不知道的。看看这时 AI 会怎么回答。||有喜欢的回答，也可以点“保存到维基”。',
   '저장한 답은 wiki 폴더 안 답변 폴더(answers)에 들어가.||좋은 답을 이렇게 위키에 다시 넣어 두면, 다음에 물어볼 때 AI 가 그 답까지 같이 읽어. 쓸수록 위키가 좋아지는 이유야.||실제로 할 땐 AI 한테 "이 답 위키에 저장해 줘"라고 말하면 돼.': '保存的回答会放进 wiki 文件夹里的回答文件夹（answers）。||像这样把好回答放回维基，下次提问时 AI 会连这些回答一起读。这就是维基越用越好的原因。||实际用的时候，跟 AI 说“把这个回答存进维基”就行。',
   '좋은 답 → **답변 폴더(answers)** 에 저장 → 다음 답이 좋아짐': '好回答 → 存进**回答文件夹（answers）** → 下次回答更好',
   '잘 물어보는 요령': '提问的小窍门',
@@ -3003,7 +3617,7 @@ module.exports = {
   '3) "기록에 없으면 없다고"': '3) “记录里没有就说没有”',
   '위키 청소 — lint': '维基清理 — lint',
   '이번 시간엔 재료(raw 폴더 속 파일)를 하나 더 요리(ingest)한 다음, 노트가 쌓이면 생기는 문제를 AI 가 찾아 알려 주고, 사용자가 좋다고 하면 고치는 작업(lint)을 볼 거야.': '这节课再烹饪（ingest）一份食材（raw 文件夹里的文件），然后看看笔记多了以后出现的问题，AI 是怎么找出来告诉你、等你同意后再修好的（lint）。',
-  '재료(raw 폴더 속 파일)를 하나 더 넣고 요리(ingest)해 보자. 이번 건 "AI 한테 시키는 법"에 대한 글이야.||이번에도 확인 창이 두 번 뜰 거야. 재료(raw 폴더 속 파일) 넣기 한 번, 요리(ingest) 한 번. 둘 다 "만들기"를 눌러 줘.': '再放一份食材（raw 文件夹里的文件）进去烹饪（ingest）吧。这次是一篇讲“怎么让 AI 来做”的文章。||这次确认窗口也会弹两次。放食材（raw 文件夹里的文件）一次，烹饪（ingest）一次。两次都点“创建”。',
+  '재료(raw 폴더 속 파일)를 하나 더 넣고 요리(ingest)해 보자. 이번 건 "AI 한테 시키는 법"에 대한 글이야. 지난 시간에 위키가 "없어"라고 했던 바로 그 내용이지.||이번에도 확인 창이 두 번 뜰 거야. 재료(raw 폴더 속 파일) 넣기 한 번, 요리(ingest) 한 번. 둘 다 "만들기"를 눌러 줘.': '再放一份食材（raw 文件夹里的文件）进去烹饪（ingest）吧。这次是一篇讲“怎么让 AI 来做”的文章，正好是上次维基说“没有”的内容。||这次确认窗口也会弹两次。放食材（raw 文件夹里的文件）一次，烹饪（ingest）一次。两次都点“创建”。',
   '재료(raw 폴더 속 파일)가 쌓이면 꼭 생기는 문제가 세 가지 있어.||1. 글마다 말이 달라. 한 글은 "하루 세 줄", 다른 글은 "하루 한 줄" 하는 식으로. 새 재료(raw 폴더 속 파일)와 안 맞게 낡아 버린 내용도 생겨.||2. 다른 노트 어디에서도 링크되지 않은 노트가 생겨. 이런 노트를 **고아 노트**라고 해.||3. 여러 노트에서 말은 나오는데, 정작 그 개념을 설명하는 노트는 없어.': '食材（raw 文件夹里的文件）多了，一定会出现三种问题。||1. 每篇说法不一样。比如一篇说“每天三行”，另一篇说“每天一行”。也会有跟新食材（raw 文件夹里的文件）对不上、已经过时的内容。||2. 出现没有被任何其他笔记链接的笔记。这种笔记叫**孤立笔记**。||3. 好几篇笔记都提到某个词，却没有一篇专门解释这个概念的笔记。',
   '## 쌓이면 생기는 문제': '## 积累后会出现的问题',
   '1. 어긋난 말 · 낡은 내용': '1. 说法冲突 · 内容过时',
@@ -3040,7 +3654,7 @@ module.exports = {
   'AI 가 노트 쓰는 방식을 바꾸고 싶으면?': '想改变 AI 写笔记的方式，怎么做？',
   'AGENTS.md 에 규칙을 적는다': '在 AGENTS.md 里写规则',
   '노트를 하나씩 직접 고친다': '自己一篇篇改笔记',
-  '맞아. 규칙 한 줄이 모든 노트에 적용돼.': '对。一行规则会用到所有笔记上。',
+  '맞아. 새 노트엔 바로 적용되고, 있던 노트는 "다시 정리해 줘" 하면 돼.': '对。新笔记马上就会照做，已有的笔记说一声“重新整理一下”就行。',
   'wiki 노트는 AI 만 고치는 거고, 하나씩 고치다 보면 금방 지쳐. 다시 골라 봐.': 'wiki 笔记只由 AI 修改，而且一篇篇改很快就会累垮。再选一次。',
   '수료 — 네 재료를 실제 AI 로': '结业 — 用真的 AI 烹饪你的食材',
   '마지막 시간이야. 지금까지는 내가 재현해서 보여 준 결과를 봤는데, 이번엔 네가 평소 쓰는 AI 로 네 재료(raw 폴더 속 파일) 하나를 직접 요리(ingest)해 볼 거야. 끝나면 수료야.': '最后一节课了。到现在为止看的都是我演示出来的结果，这次你要用平时用的 AI，亲手烹饪（ingest）一份你自己的食材（raw 文件夹里的文件）。做完就结业。',
@@ -3052,12 +3666,12 @@ module.exports = {
   '## 실제 AI 로 요리': '## 用真的 AI 烹饪',
   '클로드 앱에 폴더 연결 / 복사 · 붙여넣기': '在 Claude 应用里连接文件夹 / 复制 · 粘贴',
   '재료 하나 넣기': '放一份食材',
-  'raw 폴더에 **네 글 하나**를 넣어 줘. 이게 네 첫 재료(raw 폴더 속 파일)야. 방법은 편한 걸로 골라.\n\n1. 볼트에 있는 네 노트 하나를 파일 탐색기에서 raw 폴더 위로 끌어다 놓기 (원래 있던 자리에선 옮겨져). 옵시디언 사용법 기초 과정(A1)에서 만든 "오늘 알게 된 것" 노트도 좋아.\n2. raw 폴더를 오른쪽 클릭해서 새 노트를 만들고, 오늘 있었던 일 세 줄 기록하기\n3. Web Clipper 로 기사 하나 저장하기\n\n고르기 어려우면 그냥 기다려. 조금 있다가 내가 연습용 재료(raw 폴더 속 파일)를 대신 넣어 줄지 물어볼게.': '往 raw 文件夹里放**一篇你自己的文字**。这就是你的第一份食材（raw 文件夹里的文件）。方法挑顺手的。\n\n1. 从文件列表里把仓库中你的一篇笔记拖到 raw 文件夹上（会从原来的位置移过来）。在 Obsidian 基础课（A1）里写的“今天学到的”笔记也不错。\n2. 右键 raw 文件夹新建一篇笔记，用三行记下今天发生的事\n3. 用 Web Clipper 保存一篇文章\n\n实在挑不出来就等一下。过一会儿我会问你要不要我替你放一份练习用的食材（raw 文件夹里的文件）。',
+  'raw 폴더에 **네 글 하나**를 넣어 줘. 이게 네 첫 재료(raw 폴더 속 파일)야. 방법은 편한 걸로 골라.\n\n1. 볼트에 있는 네 노트 하나를 파일 탐색기에서 raw 폴더 위로 끌어다 놓기 (원래 있던 자리에선 옮겨져). 옵시디언 사용법 기초 과정(A1)에서 만든 "오늘 알게 된 것" 노트도 좋아.\n2. raw 폴더를 오른쪽 클릭해서 새 노트를 만들고, 오늘 있었던 일 세 줄 기록하기\n3. Web Clipper 로 기사 하나 저장하기\n\n고르기 어려우면 "지금 할 일" 칸의 **대신 해 줘**를 눌러. 연습용 재료(raw 폴더 속 파일)를 내가 넣어 줄게.': '往 raw 文件夹里放**一篇你自己的文字**。这就是你的第一份食材（raw 文件夹里的文件）。方法挑顺手的。\n\n1. 从文件列表里把仓库中你的一篇笔记拖到 raw 文件夹上（会从原来的位置移过来）。在 Obsidian 基础课（A1）里写的“今天学到的”笔记也不错。\n2. 右键 raw 文件夹新建一篇笔记，用三行记下今天发生的事\n3. 用 Web Clipper 保存一篇文章\n\n实在挑不出来，就点“现在要做”框里的**帮我做**，我替你放一份练习用的食材（raw 文件夹里的文件）。',
   '먼저 raw 폴더에 사용자 글 하나 넣기': '先往 raw 文件夹里放一篇你自己的文字',
   '**AI 에게** — "AGENTS.md 읽고 raw 의 새 재료 ingest 해 줘"': '**对 AI 说** — “读 AGENTS.md，然后 ingest raw 里的新食材”',
   '노트 하나를 파일 탐색기에서 이 raw 폴더 위로 끌어다 놓으면 돼.': '从文件列表里把一篇笔记拖到这个 raw 文件夹上就行。',
   '# 내 첫 재료\n\n- 위키 정리는 AI 한테 맡기면 된다\n- 저장만 하면 잊는다\n- 매일 세 줄이면 된다\n': '# 我的第一份食材\n\n- 维基整理交给 AI 就行\n- 只存下来就会忘\n- 每天三行就够了\n',
-  'AI 가 다 쓰면 wiki 폴더에 새 노트가 생겨. 아직이면 AI 창을 한번 확인해 봐.': 'AI 写完后，wiki 文件夹里会出现新笔记。还没出现的话，去 AI 窗口看一眼。',
+  'AI 가 다 쓰면 wiki 폴더에 새 노트가 생기거나 있던 노트가 바뀌어. 아직이면 AI 창을 한번 확인해 봐.': 'AI 写完后，wiki 文件夹里会出现新笔记，或者已有的笔记会变。还没出现的话，去 AI 窗口看一眼。',
   '네 재료(raw 폴더 속 파일)로, 네 AI 가 만든 첫 노트가 생겼어. 수료 축하해!': '用你的食材（raw 文件夹里的文件），由你的 AI 做出的第一篇笔记诞生了。恭喜结业！',
   '앞으로 할 일': '接下来要做的事',
   '1. **매일 세 줄**: raw 폴더에 오늘 한 일, 알게 된 것, 메모. 형식은 상관없어.\n2. **일주일에 한 번 요리(ingest)**: 요일을 정해 둬. "생각날 때 하지" 하면 잘 안 하게 돼.\n3. **처음엔 재료를 하나씩**: 재료(raw 폴더 속 파일)를 한꺼번에 몰아넣지 말고, 하나 요리할 때마다 AI 가 쓴 노트를 훑어봐. 마음에 안 들면 AGENTS.md 에 규칙을 더하면 돼.\n4. **이번 달 안에 한 번 꺼내 쓰기**: 한 주 정리를 부탁하든, "그때 왜 그렇게 했더라"를 물어보든. 한 번 해 보면 왜 기록하는지 실감이 나.': '1. **每天三行**：往 raw 文件夹里写今天做了什么、学到了什么、随手笔记。格式无所谓。\n2. **每周烹饪（ingest）一次**：定好星期几。“想起来再做”的话，往往就不会做了。\n3. **一开始一次一份食材**：别把食材（raw 文件夹里的文件）一股脑全塞进去，每烹饪一份就扫一眼 AI 写的笔记。不满意就在 AGENTS.md 里加规则。\n4. **这个月内拿出来用一次**：不管是请它整理一周，还是问“我那时为什么那么做来着”。试过一次，你就会真切体会到为什么要记录。',
@@ -3067,7 +3681,7 @@ module.exports = {
   '3. 처음엔 재료를 하나씩': '3. 一开始一次一份食材',
   '4. 한 달에 한 번 꺼내 쓰기': '4. 每月拿出来用一次',
   '다음에 쓸 도구': '接下来用的工具',
-  '이 연습 폴더를 그대로 계속 써도 되고, 더 본격적인 도구로 옮겨 가도 돼.\n\n1. **Karpathy LLM Wiki 플러그인**: 카파시의 LLM Wiki 아이디어를 구현한 커뮤니티 플러그인이야. 이름에 카파시가 들어가지만 카파시가 직접 만든 건 아니야. 옵시디언 설정의 커뮤니티 플러그인에서 설치할 수 있어. 위키 폴더를 이 연습 폴더의 `wiki` 로 지정하면 지금까지 만든 노트에 이어서 쓸 수 있어.\n2. **클로드 데스크톱 앱**: 볼트 폴더를 연결해 두면 "ingest 해 줘" 한마디로 요리(ingest)할 수 있어.\n\n나는 화면 아래에 계속 있을게. 가끔 "오늘 세 줄 기록했어?" 하고 물어볼 거야.': '这个练习文件夹可以一直接着用，也可以换到更正式的工具。\n\n1. **Karpathy LLM Wiki 插件**：把卡帕西的 LLM Wiki 想法做出来的第三方插件。名字里有卡帕西，但不是卡帕西本人做的。可以在 Obsidian 设置的第三方插件里安装。把维基文件夹指定为这个练习文件夹的 `wiki`，就能接着目前做好的笔记继续写。\n2. **Claude 桌面应用**：连上仓库文件夹后，一句“ingest 一下”就能烹饪（ingest）。\n\n我会一直待在屏幕下方。偶尔会问你：“今天的三行记了吗？”',
+  '이 연습 폴더를 그대로 계속 써도 되고, 더 본격적인 도구로 옮겨 가도 돼.\n\n1. **Karpathy LLM Wiki 플러그인**: 카파시의 LLM Wiki 아이디어를 구현한 커뮤니티 플러그인이야. 이름에 카파시가 들어가지만 카파시가 직접 만든 건 아니야. 옵시디언 설정의 커뮤니티 플러그인에서 설치할 수 있어. 위키 폴더를 이 연습 폴더의 `wiki` 로 지정하면 지금까지 만든 노트에 이어서 쓸 수 있어.\n2. **클로드 데스크톱 앱**: 볼트 폴더를 연결해 두면 "ingest 해 줘" 한마디로 요리(ingest)할 수 있어.\n\n어떤 길로 가든, 진행 지도의 **내 위키** 칸에서 요리하기 · 물어보기 · 청소를 바로 시작할 수 있어.\n\n나는 화면 아래에 계속 있을게. 가끔 "오늘 세 줄 기록했어?" 하고 물어볼 거야.': '这个练习文件夹可以一直接着用，也可以换到更正式的工具。\n\n1. **Karpathy LLM Wiki 插件**：把卡帕西的 LLM Wiki 想法做出来的第三方插件。名字里有卡帕西，但不是卡帕西本人做的。可以在 Obsidian 设置的第三方插件里安装。把维基文件夹指定为这个练习文件夹的 `wiki`，就能接着目前做好的笔记继续写。\n2. **Claude 桌面应用**：连上仓库文件夹后，一句“ingest 一下”就能烹饪（ingest）。\n\n不管走哪条路，都可以在课程地图的**我的维基**框里直接开始烹饪、提问、清理。\n\n我会一直待在屏幕下方。偶尔会问你：“今天的三行记了吗？”',
   '고마워': '谢谢',
   '## 다음 도구': '## 接下来的工具',
   '커뮤니티 플러그인 Karpathy LLM Wiki · 클로드 데스크톱 앱': 'Karpathy LLM Wiki 第三方插件 · Claude 桌面应用',
@@ -3075,6 +3689,41 @@ module.exports = {
   '## 위키를 키우는 법': '## 让维基长大的方法',
   '세 줄은 시작일 뿐': '三行只是开始',
   '기록의 질 ↑ · 맥락(왜, 무슨 생각) ↑ → 위키가 **풍성해짐**': '记录质量 ↑ · 背景（为什么、在想什么）↑ → 维基**更丰富**',
+  // ── 14차 ──
+  '옵시디언은 써 본 적 있어?': '用过 Obsidian 吗？',
+  '처음이야': '第一次用',
+  '써 봤어': '用过',
+  '그럼 앞부분(A)은 건너뛰어도 돼. 노트, 마크다운, 링크, 그래프 뷰를 다루는 부분이야.||건너뛰면 뒷부분에서 쓸 연습 노트 몇 개만 내가 만들어 둘게. 바로 위키 만들기로 갈까?': '那前半部分（A）可以跳过，讲的是笔记、Markdown、链接和关系图谱。||跳过的话，我只把后半部分要用的几篇练习笔记先建好。直接去做维基吗？',
+  '위키로 바로 갈래': '直接做维基',
+  '기초부터 볼래': '从基础开始',
+  '괜찮아. 처음부터 하나씩 같이 해 보자.': '没关系，从头开始一步一步来。',
+  '"오늘 알게 된 것" 노트에 세 줄 적기': '在“今天学到的”笔记里写三行',
+  '연습장에 "# 제목" 한 줄 쓰기': '在练习本里写一行“# 标题”',
+  '연습장에 "- 목록" 한 줄 쓰기': '在练习本里写一行“- 列表”',
+  '아무 단어나 별표 두 개로 감싸기': '用两个星号把任意一个词包起来',
+  '고양이 노트에 [[츄르]] 링크 걸기': '在“猫”笔记里加上 [[猫条]] 链接',
+  'AGENTS.md 열어 보기': '打开 AGENTS.md',
+  '"개인 위키" 노트 열기': '打开“个人维基”笔记',
+  '노트가 많아서 점이 빽빽하지? 연습 폴더만 볼 수도 있어.||그래프 뷰 오른쪽 위의 톱니바퀴를 누르고, **필터** 칸의 검색창에 `path:"{root}"` 라고 쓰면 돼. 지우면 다시 전부 보여.': '笔记太多，点挤成一团了吧？可以只看练习文件夹。||点关系图谱右上角的齿轮，在**筛选**栏的搜索框里输入 `path:"{root}"`。删掉就又全部显示。',
+  '재료 하나를 요리(ingest)하면 어떻게 될까?': '烹饪（ingest）一份食材会怎么样？',
+  'wiki 에 노트 여러 개가 생기거나 바뀐다': 'wiki 里会新增或修改好几篇笔记',
+  '재료가 wiki 폴더로 옮겨진다': '食材会被移到 wiki 文件夹',
+  '맞아. 재료(raw 폴더 속 파일)는 그대로 있고, 정리한 노트가 wiki 에 생겨.': '对。食材（raw 文件夹里的文件）原地不动，整理好的笔记出现在 wiki 里。',
+  '재료(raw 폴더 속 파일)는 raw 폴더에 그대로 있어. AI 는 읽기만 하거든. 다시 골라 봐.': '食材（raw 文件夹里的文件）还在 raw 文件夹里，AI 只会读它。再选一次吧。',
+  '채팅에 파일을 올려 묻는 것과 LLM Wiki 의 가장 큰 차이는?': '把文件上传到聊天里提问，和 LLM Wiki 最大的区别是什么？',
+  '정리한 결과가 노트로 쌓인다': '整理的结果会作为笔记积累下来',
+  'AI 가 더 빨리 답한다': 'AI 回答得更快',
+  '맞아. 새 재료(raw 폴더 속 파일)가 들어올 때마다 옛 노트도 같이 좋아져.': '对。每放进一份新食材（raw 文件夹里的文件），旧笔记也会跟着变好。',
+  '빠르기 얘기가 아니야. 대화가 끝난 뒤에 무엇이 남는지 떠올려 봐.': '和快慢没关系。想想对话结束之后，还剩下什么。',
+  'AI 가 "위키에 없어"라고 답하면 어떻게 할까?': 'AI 回答“维基里没有”，该怎么办？',
+  '그 내용이 담긴 재료를 넣고 요리한다': '放进讲这个内容的食材，再烹饪',
+  'AI 에게 아는 대로 채워 달라고 한다': '让 AI 凭自己知道的补上',
+  '맞아. 위키에 없다는 건 재료(raw 폴더 속 파일)가 없다는 뜻이야. 넣고 요리(ingest)하면 그때부터 답할 수 있어.': '对。维基里没有，说明缺食材（raw 文件夹里的文件）。放进去烹饪（ingest），从那时起就能回答了。',
+  '근거 없는 내용이 위키에 섞이면, 나중에 뭐가 네 기록인지 알 수 없게 돼. 다시 골라 봐.': '没有依据的内容混进维基，以后就分不清哪些是你自己的记录了。再选一次吧。',
+  'raw 폴더에 네 글 하나 넣기': '往 raw 文件夹里放一篇你的文字',
+  'AI 가 wiki 에 노트를 쓸 때까지 기다리기': '等 AI 在 wiki 里写好笔记',
+  '막혔어': '卡住了',
+  'AI 가 아직이야? 막힌 데가 있으면 같이 풀어 보자.': 'AI 还没好吗？如果卡在哪里了，我们一起解决。',
 };
 
 };
@@ -3092,15 +3741,55 @@ class Practice {
     this.app = plugin.app;
   }
 
+  // 연습 폴더 이름. 한번 만들면 그 이름으로 굳힌다 — 기본 이름은 언어마다 달라서, 굳히지 않으면
+  // 수업 중에 언어를 바꾸는 순간 다른 폴더를 찾다가 수업이 멈춘다
   root() {
     const s = this.plugin.settings;
-    return (s.practiceFolder || DEFAULT_ROOT[s.language] || DEFAULT_ROOT.ko).replace(/\/+$/, '');
+    const st = this.plugin.state;
+    return (s.practiceFolder || (st && st.root) || DEFAULT_ROOT[s.language] || DEFAULT_ROOT.ko).replace(/\/+$/, '');
+  }
+
+  // 노트 이름 · 내용의 언어. 폴더를 만들 때의 언어로 굳힌다 (고양이 말의 언어는 설정을 바로 따른다)
+  lang() {
+    return this.plugin.state.contentLang || this.plugin.settings.language;
+  }
+
+  pin() {
+    const st = this.plugin.state;
+    if (!st.root) st.root = this.root();
+    if (!st.contentLang) st.contentLang = this.plugin.settings.language;
+  }
+
+  unpin() {
+    this.plugin.state.root = null;
+    this.plugin.state.contentLang = null;
+  }
+
+  // 설정에서 이름을 바꿨다: 이미 만든 폴더도 같이 옮긴다. 그 이름의 폴더가 이미 있으면 false
+  async rename(name) {
+    const { vault, fileManager } = this.app;
+    const from = this.root();
+    const st = this.plugin.state;
+    const to = name || DEFAULT_ROOT[this.lang()] || DEFAULT_ROOT.ko;
+    if (to !== from) {
+      const old = vault.getAbstractFileByPath(from);
+      if (old && vault.getAbstractFileByPath(to)) return false;
+      if (old) await fileManager.renameFile(old, to);
+      const move = (p) => (p === from || p.startsWith(from + '/') ? to + p.slice(from.length) : p);
+      for (const s of Object.values(st.snapshots || {})) {
+        s.created = (s.created || []).map(move);
+        for (const x of [...(s.appended || []), ...(s.replaced || [])]) x.path = move(x.path);
+      }
+      if (st.root) st.root = to;
+    }
+    this.plugin.settings.practiceFolder = name || null;
+    return true;
   }
 
   // 경로. { ko, en } 꼴이면 지금 언어 것을 고른다 (엔진을 거치지 않고 바로 올 때도 있다 — waitFor 의 fallback 쓰기)
   resolve(p) {
     if (p && typeof p === 'object') {
-      const lang = this.plugin.settings.language;
+      const lang = this.lang();
       p = p[lang] != null ? p[lang] : p.ko;
     }
     if (typeof p !== 'string') return p;
@@ -3146,6 +3835,7 @@ class Practice {
     const { vault, workspace } = this.app;
     const path = this.resolve(w.path);
     if (!this.inside(path)) throw new Error('practice: write outside practice folder ' + path);
+    this.pin();
     const snap = this.snapshot(lessonId);
     const exists = () => vault.getAbstractFileByPath(path);
     switch (w.op) {
@@ -3188,7 +3878,9 @@ class Practice {
       case 'append': {
         const f = exists();
         if (!f || Array.isArray(f.children)) throw new Error('practice: no note to append ' + path);
-        const t = w.content ? text(w.content) : '';
+        let t = w.content ? text(w.content) : '';
+        // 노트가 빈 목록 점으로 끝나 있으면 그 점부터 채운다 (빈 점이 하나 남지 않게)
+        if (/(^|\n)[-*] $/.test(await vault.read(f))) t = t.replace(/^\n*[-*] /, '');
         await vault.append(f, t);
         snap.appended.push({ path, text: t });
         return path;
@@ -3212,7 +3904,12 @@ class Practice {
   async wipe() {
     const { vault } = this.app;
     const root = vault.getAbstractFileByPath(this.root());
-    if (!root) return 0;
+    this.plugin.state.snapshots = {};
+    this.plugin.state.ingested = [];
+    if (!root) {
+      this.unpin();
+      return 0;
+    }
     const files = vault.getAllLoadedFiles().filter((f) => this.inside(f.path) && f.path !== this.root());
     // 깊은 것부터 (파일 → 폴더)
     files.sort((a, b) => b.path.length - a.path.length);
@@ -3227,8 +3924,7 @@ class Practice {
       await this.app.fileManager.trashFile(again);
       n++;
     }
-    this.plugin.state.snapshots = {};
-    this.plugin.state.ingested = [];
+    this.unpin();
     return n;
   }
 
@@ -3258,9 +3954,13 @@ class Practice {
       if (!this.inside(path)) continue;
       const f = vault.getAbstractFileByPath(path);
       if (!f) continue;
+      // 폴더 안에 사용자가 넣은 것이 남아 있으면 폴더는 두고 간다
+      if (Array.isArray(f.children) && f.children.length) continue;
       await this.app.fileManager.trashFile(f);
       n++;
     }
+    // 이 레슨에서 요리한 재료는 다시 "아직 요리 안 함"으로
+    if (snap.ingested) st.ingested = (st.ingested || []).filter((r) => !snap.ingested.includes(r));
     delete st.snapshots[lessonId];
     return n;
   }
@@ -3270,25 +3970,121 @@ module.exports = { Practice, DEFAULT_ROOT };
 
 };
 
+__defs["core/raws"] = function (module, exports, require) {
+// raw 폴더의 재료와 wiki 폴더의 노트를 센다. "아직 요리(ingest) 안 한 재료" 판정과 진행 지도의 "내 위키" 숫자가 여기서 나온다.
+//
+// 요리했나? 는 둘 중 하나면 그렇다고 본다
+//  1. 플러그인이 직접 요리해서 적어 둔 목록(state.ingested)에 있다
+//  2. wiki 의 어떤 노트가 'raw/<파일 이름>' 을 재료로 적어 두었다 (클로드 앱처럼 플러그인 밖에서 요리한 경우. 규칙 파일이 그렇게 적으라고 한다)
+'use strict';
+const { writtenLines } = require('./written');
+
+const base = (p) => String(p).split('/').pop().replace(/\.md$/i, '');
+const isGuide = (name) => /^(README|읽어 주세요)\.md$/i.test(name);
+
+const under = (plugin, rel) => {
+  const dir = plugin.practice.resolve('practice:' + rel) + '/';
+  return plugin.app.vault.getMarkdownFiles().filter((f) => f.path.startsWith(dir));
+};
+const rawFiles = (plugin) => under(plugin, 'raw').filter((f) => !isGuide(f.name));
+// 목차 · 작업 기록을 뺀 진짜 노트
+const isMeta = (plugin, f) => ['wiki/index.md', 'wiki/log.md'].some((r) => f.path === plugin.practice.resolve('practice:' + r));
+const wikiNotes = (plugin) => under(plugin, 'wiki').filter((f) => !isMeta(plugin, f));
+
+async function wikiText(plugin) {
+  const { vault } = plugin.app;
+  return (await Promise.all(under(plugin, 'wiki').map((f) => vault.cachedRead(f)))).join('\n');
+}
+
+// 아직 요리 안 한 재료 [{ name, rel, file, content }]. 아무것도 안 적힌 빈 노트는 재료로 치지 않는다
+async function freshRaws(plugin) {
+  const done = new Set(plugin.state.ingested || []);
+  const root = plugin.practice.resolve('practice:raw') + '/';
+  const text = (await wikiText(plugin)).normalize('NFC');
+  const out = [];
+  for (const f of rawFiles(plugin)) {
+    const name = f.path.slice(root.length);
+    const rel = 'raw/' + name;
+    if (done.has(rel) || text.includes(rel.replace(/\.md$/i, '').normalize('NFC'))) continue;
+    const content = await plugin.app.vault.cachedRead(f);
+    if (!writtenLines(content).length) continue;
+    out.push({ name, rel, file: f, content });
+  }
+  return out;
+}
+
+function markIngested(plugin, rels) {
+  const st = plugin.state;
+  st.ingested = [...new Set([...(st.ingested || []), ...rels])];
+  plugin.saveSoon();
+}
+
+// 진행 지도의 "내 위키": { raws, notes, links, orphans: [이름], missing: [이름], fresh }. wiki 폴더가 아직 없으면 null
+async function wikiStats(plugin) {
+  const { app } = plugin;
+  if (!app.vault.getAbstractFileByPath(plugin.practice.resolve('practice:wiki'))) return null;
+  const notes = wikiNotes(plugin);
+  const paths = new Set(notes.map((f) => f.path));
+  const { resolvedLinks, unresolvedLinks } = app.metadataCache;
+  const linked = new Set();
+  const missing = new Set();
+  let links = 0;
+  for (const f of notes) {
+    for (const to of Object.keys(resolvedLinks[f.path] || {})) {
+      if (!paths.has(to) || to === f.path) continue;
+      links++;
+      linked.add(to);
+    }
+    for (const name of Object.keys(unresolvedLinks[f.path] || {})) if (!/^raw\//.test(name)) missing.add(base(name));
+  }
+  // 고아 노트는 개념 노트에서만 센다 (요약 · 답변은 목차에서만 이어지는 게 정상이다)
+  const concepts = plugin.practice.resolve('practice:wiki/concepts') + '/';
+  const orphans = notes.filter((f) => f.path.startsWith(concepts) && !linked.has(f.path)).map((f) => f.path);
+  return { raws: rawFiles(plugin).length, notes: notes.length, links, orphans, missing: [...missing], fresh: (await freshRaws(plugin)).length };
+}
+
+module.exports = { base, isGuide, rawFiles, wikiNotes, freshRaws, markIngested, wikiStats };
+
+};
+
 __defs["core/realmode"] = function (module, exports, require) {
-// 실전 모드 (B8). 사용자가 이미 쓰는 AI 로 진짜 ingest 를 한 번 한다. 플러그인은 LLM 을 부르지 않는다.
-//  real: 'askMode'      평소 쓰는 AI 를 묻는다 → vars.mode = 'folder'(클로드 데스크톱 앱, 폴더 연결) | 'paste'(그 밖, 복붙)
+// 실전 모드 (B8 과 졸업 뒤의 "내 위키"). 사용자가 이미 쓰는 AI 로 진짜 ingest · query · lint 를 한다. 플러그인은 LLM 을 부르지 않는다.
+//  real: 'askMode'      평소 쓰는 AI 를 묻는다 → state.aiMode = 'folder'(클로드 데스크톱 앱, 폴더 연결) | 'paste'(그 밖, 복붙)
 //  real: 'folderGuide'  클로드 앱에 볼트 폴더를 연결하는 법 카드 + 확인 프롬프트 복사
-//  real: 'ingest'       folder: ingest 프롬프트 복사 카드 / paste: 프롬프트 묶어 복사 → 답 붙여넣기 → 쪽으로 쪼개 승인 → 적용
-//  real: 'promptCards'  졸업 선물: 매일 쓸 프롬프트 3장 복사 버튼
+//  real: 'ingest'       folder: ingest 프롬프트 복사 카드 / paste: 프롬프트 묶어 복사 → 답 붙여넣기 → 노트로 쪼개 승인 → 적용
+//  real: 'rescue'       AI 쪽이 막혔을 때: 문장 다시 복사 / 복붙으로 바꾸기 / 나중에
+//  real: 'settle'       folder 에서 AI 가 다 썼다: 새 노트를 세고, 요리한 재료를 적어 두고, 첫 노트를 연다
+//  real: 'promptCards'  졸업 선물: 매일 쓸 프롬프트 3장 복사 버튼 (폴더를 연결했을 때만 쓸모가 있다)
+// 졸업 뒤: cook · ask · clean (진행 지도의 "내 위키" 버튼, 명령, ingest 요일의 고양이)
 'use strict';
 const clipboard = require('./clipboard');
+const wikiindex = require('./wikiindex');
+const { samples } = require('./samples');
+const { localStamp } = require('./day');
+const { base, wikiNotes, freshRaws, markIngested } = require('./raws');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const same = (x) => x;
+const INDEX = 'practice:wiki/index.md';
+const LOG = 'practice:wiki/log.md';
 
+const modeOf = (engine) => engine.plugin.state.aiMode || (engine.progress.vars && engine.progress.vars.mode) || null;
+
+function setMode(engine, mode) {
+  engine.plugin.state.aiMode = mode;
+  engine.progress.vars.mode = mode; // 레슨의 { if: 'mode' } 가 본다
+}
+
+// 클립보드에 넣는다. 안 되면 글을 띄워 직접 복사하게 한다
 async function copy(engine, text) {
+  const T = engine.T;
   try {
     await navigator.clipboard.writeText(text);
-    engine.plugin.notice(engine.T.t('real.copied'));
+    engine.plugin.notice(T.t('real.copied'));
     return true;
   } catch (e) {
     console.error('[LLM Wiki Tutor] clipboard', e);
-    engine.plugin.notice(engine.T.t('real.copyFailed'));
+    await engine.plugin.askPaste({ title: T.t('real.copySelf'), help: T.t('real.copyFailed'), value: text, apply: T.t('replay.ok') });
     return false;
   }
 }
@@ -3299,134 +4095,289 @@ async function readPractice(engine, rel) {
   return engine.app.vault.cachedRead(f);
 }
 
-// 아직 요리 안 한 재료 (raw/ 안의 .md 중 ingested 목록에 없는 것, 안내문 제외)
-async function freshRaws(engine) {
-  const root = engine.path('practice:raw');
-  const folder = engine.app.vault.getAbstractFileByPath(root);
-  if (!folder || !Array.isArray(folder.children)) return [];
-  const done = new Set(engine.plugin.state.ingested || []);
-  const out = [];
-  for (const f of folder.children) {
-    if (Array.isArray(f.children) || f.extension !== 'md') continue;
-    const rel = 'raw/' + f.name;
-    if (done.has(rel) || /읽어 주세요|README/i.test(f.name)) continue;
-    out.push({ name: f.name, rel, content: await engine.app.vault.cachedRead(f) });
-  }
-  return out;
+// 프롬프트에 실을 지금 노트들
+async function currentNotes(engine, needle, cap) {
+  const root = engine.practice.root() + '/';
+  const list = await Promise.all(wikiNotes(engine.plugin).map(async (f) => ({ path: f.path.slice(root.length), content: await engine.app.vault.cachedRead(f), mtime: f.stat.mtime })));
+  return clipboard.pickNotes(list, needle, cap);
 }
 
-function markIngested(engine, rels) {
-  const st = engine.plugin.state;
-  st.ingested = [...new Set([...(st.ingested || []), ...rels])];
-  engine.plugin.saveSoon();
+async function prompt(engine, kind, extra = {}) {
+  const used = (extra.raws || []).reduce((n, r) => n + r.content.length, 0);
+  const needle = extra.question || (extra.raws || []).map((r) => r.content).join('\n');
+  const { notes, omitted } = await currentNotes(engine, needle, Math.max(8000, 60_000 - used));
+  return clipboard.build(kind, { lang: engine.lang, agents: await readPractice(engine, 'AGENTS.md'), index: await readPractice(engine, 'wiki/index.md'), notes, omitted, ...extra });
 }
 
 async function askMode(engine) {
   const T = engine.T;
   const i = await engine.host.ask(T.t('real.askMode'), [T.t('real.modeClaude'), T.t('real.modeOther')]);
-  engine.progress.vars.mode = i === 0 ? 'folder' : 'paste';
-  engine.progress.vars.modeIdx = i;
+  if (i == null) return 'stop';
+  setMode(engine, i === 0 ? 'folder' : 'paste');
   await engine.plugin.save();
 }
 
 async function folderGuide(engine, step, L, live) {
   const T = engine.T;
   const h = engine.host;
-  const vaultName = engine.app.vault.getName();
-  const r = await h.card(T.t('real.folderTitle'), T.t('real.folderBody', { vault: vaultName }), [T.t('real.copyCheck'), T.t('real.ok')]);
-  if (!live()) return 'stop';
-  if (r === 0) {
-    await copy(engine, T.t('real.checkPrompt'));
-    await h.say(T.t('real.checkSay'), { ms: 6000 });
-  }
-}
-
-async function ingestFolder(engine, L, live) {
-  const T = engine.T;
-  const h = engine.host;
-  const root = engine.practice.root();
-  const prompt = T.t('real.ingestPrompt', { root });
-  const r = await h.card(T.t('real.ingestFolderTitle'), T.t('real.ingestFolderBody', { root }), [T.t('real.copyPrompt'), T.t('real.ok')]);
-  if (!live()) return 'stop';
-  if (r === 0) await copy(engine, prompt);
-  await h.say(T.t('real.waitFolder'), { ms: 6000 });
-}
-
-async function ingestPaste(engine, L, live) {
-  const T = engine.T;
-  const h = engine.host;
-  const raws = await freshRaws(engine);
-  if (!raws.length) {
-    await h.say(T.t('real.noFresh'), { ms: 5000 });
-    return;
-  }
-  const prompt = clipboard.build('ingest', { lang: T.lang, agents: await readPractice(engine, 'AGENTS.md'), index: await readPractice(engine, 'wiki/index.md'), raws });
-  const r = await h.card(T.t('real.pasteTitle'), T.t('real.pasteBody', { n: raws.length }), [T.t('real.copyPrompt'), T.t('engine.later')]);
-  if (!live()) return 'stop';
-  if (r !== 0) return 'stop';
-  await copy(engine, prompt);
-  await h.say(T.t('real.pasteSay'), { ms: 7000 });
-  // 답 붙여넣기
+  const vault = engine.app.vault.getName();
   for (;;) {
-    const text = await engine.plugin.askPaste();
+    const r = await h.card(T.t('real.folderTitle'), T.t('real.folderBody', { vault }), [T.t('real.copyCheck'), T.t('real.ok')]);
     if (!live()) return 'stop';
-    if (text == null) {
-      await h.say(T.t('engine.laterOk'), { ms: 4000 });
-      return 'stop';
-    }
-    const parsed = clipboard.parse(text, engine.practice.root());
-    let writes;
-    if (!parsed || !parsed.files.length) {
-      // 경계 표시가 없으면 통째로 한 쪽에 — 사용자가 나중에 나눈다
-      const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ').replace(':', '');
-      writes = [{ op: 'put', path: `practice:wiki/${T.t('real.rawAnswerName', { stamp })}.md`, content: String(text).trim() + '\n' }];
-      await h.say(T.t('real.noBlocks'), { ms: 6000 });
-    } else {
-      writes = parsed.files.map((f) => ({ op: 'put', path: 'practice:' + f.path, content: f.content }));
-      if (parsed.skipped.length) engine.plugin.notice(T.t('real.skipped', { n: parsed.skipped.length }));
-    }
-    const text2 = (o) => engine.text(o);
-    const ok = await engine.plugin.confirmWrites(writes.map((w) => engine.practice.describe(w, text2)));
+    if (r !== 0) return;
+    await copy(engine, T.t('real.checkPrompt'));
+    await h.say(T.t('real.checkSay'));
     if (!live()) return 'stop';
-    if (!ok) continue; // 다시 붙여넣을 기회
-    for (const w of writes) await engine.practice.apply(w, L.id, text2);
-    // index · log 가 답에 없었으면 플러그인이 한 줄씩 채운다
-    const paths = new Set(writes.map((w) => w.path));
-    if (!paths.has('practice:wiki/index.md')) {
-      const lines = writes.filter((w) => !/wiki\/(index|log)\.md$/.test(w.path)).map((w) => `- [[${w.path.split('/').pop().replace(/\.md$/, '')}]]`);
-      if (lines.length) await engine.practice.apply({ op: 'append', path: 'practice:wiki/index.md', content: `\n${lines.join('\n')}\n` }, L.id, text2);
-    }
-    if (!paths.has('practice:wiki/log.md')) await engine.practice.apply({ op: 'append', path: 'practice:wiki/log.md', content: `- ingest · ${raws.map((r) => r.name).join(', ')} → ${writes.length} ${T.t('real.pages')}\n` }, L.id, text2);
-    markIngested(engine, raws.map((r) => r.rel));
-    engine.checks.feed();
-    h.fx({ type: 'confetti' });
-    await h.say(T.t('real.applied', { n: writes.length }), { kind: 'cheer' });
-    return;
   }
+}
+
+// 문장을 복사하는 카드. 복사했으면 true, "나중에"면 false
+async function copyCard(engine, title, body, text, live) {
+  const T = engine.T;
+  const r = await engine.host.card(title, body, [T.t('real.copyPrompt'), T.t('engine.later')]);
+  if (!live()) return false;
+  if (r !== 0) {
+    await engine.host.say(T.t('engine.laterOk'));
+    return false;
+  }
+  await copy(engine, text);
+  return live();
+}
+
+async function ingestFolder(engine, live) {
+  const T = engine.T;
+  const root = engine.practice.root();
+  if (!(await copyCard(engine, T.t('real.ingestFolderTitle'), T.t('real.ingestFolderBody', { root }), T.t('real.ingestPrompt', { root }), live))) return 'stop';
+  await engine.host.say(T.t('real.waitFolder'));
+  if (!live()) return 'stop';
+}
+
+// AI 답을 받는다 → 붙여넣은 글, 또는 null (나중에). 우리가 준 프롬프트를 그대로 붙이면 다시 묻는다
+async function receive(engine, opts, live) {
+  for (;;) {
+    const text = await engine.plugin.askPaste(opts);
+    if (!live()) return null;
+    if (text == null) {
+      await engine.host.say(engine.T.t('engine.laterOk'));
+      return null;
+    }
+    if (!clipboard.isPrompt(text)) return text;
+    await engine.host.say(engine.T.t('paste.isPrompt'));
+    if (!live()) return null;
+  }
+}
+
+// 받은 노트들을 미리보기로 보여 주고 쓴다. 목차는 합치고(빠진 줄 되살리기), 작업 기록은 한 줄 덧붙인다 → 쓴 노트 수, 거절하면 0
+async function applyFiles(engine, files, logLine, owner, live) {
+  const T = engine.T;
+  const { vault } = engine.app;
+  const S = samples(engine.lang);
+  const writes = files.filter((f) => f.path !== 'wiki/index.md').map((f) => ({ op: 'put', path: 'practice:' + f.path, content: f.content }));
+  const given = files.find((f) => f.path === 'wiki/index.md');
+  const cur = await readPractice(engine, 'wiki/index.md');
+  const names = new Set([...wikiNotes(engine.plugin).map((f) => f.basename), ...writes.map((w) => base(w.path))]);
+  let index = given ? wikiindex.merge(cur, given.content, (n) => names.has(n)) : cur;
+  // 목차에 안 올라간 노트는 제 칸에 한 줄 넣는다
+  const HEADS = { sources: S.SOURCES_HEAD, concepts: S.CONCEPTS_HEAD, answers: S.ANSWERS_HEAD };
+  for (const w of writes) index = wikiindex.add(index, HEADS[w.path.split('/')[1]] || '', base(w.path));
+  if (index !== cur) writes.push({ op: 'put', path: INDEX, content: index });
+  const n = files.filter((f) => f.path !== 'wiki/index.md').length;
+  if (!(await engine.confirm(writes.map((w) => engine.practice.describe(w, same)), live))) return 0;
+  for (const w of writes) await engine.practice.apply(w, owner, same);
+  const line = `- ${logLine(n)}\n`;
+  if (vault.getAbstractFileByPath(engine.path(LOG))) await engine.practice.apply({ op: 'append', path: LOG, content: line }, owner, same);
+  engine.checks.feed();
+  if (writes.length) await engine.openNote(engine.path(writes[0].path));
+  return n || writes.length;
+}
+
+// 노트를 나누는 표시가 없는 답은 통째로 한 노트에 받는다
+const whole = (engine, text, dir = 'wiki') => [{ path: `${dir}/${engine.T.t('real.rawAnswerName', { stamp: localStamp() })}.md`, content: String(text).trim() + '\n' }];
+
+async function parseAnswer(engine, text, dir) {
+  const T = engine.T;
+  const parsed = clipboard.parse(text, engine.practice.root());
+  if (parsed && parsed.skipped.length) engine.plugin.notice(T.t('real.skipped', { n: parsed.skipped.length }));
+  if (parsed && parsed.files.length) return parsed.files;
+  await engine.host.say(T.t('real.noBlocks'));
+  return whole(engine, text, dir);
+}
+
+async function ingestPaste(engine, owner, live) {
+  const T = engine.T;
+  const h = engine.host;
+  const all = await freshRaws(engine.plugin);
+  if (!all.length) {
+    await h.say(T.t('real.noFresh'));
+    return 'stop';
+  }
+  const raws = clipboard.pickRaws(all);
+  const body = T.t('real.pasteBody', { n: raws.length, list: raws.map((r) => `- ${base(r.name)}`).join('\n') }) + (raws.length < all.length ? '\n\n' + T.t('real.pasteMore', { n: all.length - raws.length }) : '');
+  if (!(await copyCard(engine, T.t('real.pasteTitle'), body, await prompt(engine, 'ingest', { raws }), live))) return 'stop';
+  await h.say(T.t('real.pasteSay'));
+  if (!live()) return 'stop';
+  const text = await receive(engine, {}, live);
+  if (text == null) return 'stop';
+  const files = await parseAnswer(engine, text);
+  if (!live()) return 'stop';
+  const rels = raws.map((r) => r.rel);
+  const n = await applyFiles(engine, files, (k) => `ingest · ${raws.map((r) => r.rel).join(', ')} → ${T.t('real.pages', { n: k })}`, owner, live);
+  if (!live() || !n) return 'stop';
+  const snap = engine.practice.snapshot(owner);
+  snap.ingested = [...(snap.ingested || []), ...rels];
+  markIngested(engine.plugin, rels);
+  engine.progress.vars.ingestDone = true;
+  h.fx({ type: 'confetti' });
+  await h.say(T.t('real.applied', { n }), { kind: 'cheer' });
 }
 
 async function ingest(engine, step, L, live) {
-  // 이 시각 뒤에 wiki/ 에 생긴 파일을 "진짜 요리 결과"로 센다 (레슨의 waitFor newFileUnder since: '$ingestAt')
-  engine.progress.vars.ingestAt = Date.now();
+  const v = engine.progress.vars;
+  // 이 시각 뒤에 wiki/ 에 생기거나 바뀐 파일을 "진짜 요리 결과"로 센다 (레슨의 waitFor filesTouched since: '$ingestAt')
+  v.ingestAt = Date.now();
+  v.ingestDone = false;
+  v.cooking = (await freshRaws(engine.plugin)).map((r) => r.rel);
   engine.plugin.saveSoon();
-  return engine.progress.vars.mode === 'folder' ? ingestFolder(engine, L, live) : ingestPaste(engine, L, live);
+  return modeOf(engine) === 'folder' ? ingestFolder(engine, live) : ingestPaste(engine, L.id, live);
+}
+
+async function rescue(engine, step, L, live) {
+  const T = engine.T;
+  const h = engine.host;
+  const root = engine.practice.root();
+  const r = await h.card(T.t('real.rescueTitle'), T.t('real.rescueBody', { vault: engine.app.vault.getName() }), [T.t('real.copyAgain'), T.t('real.switchPaste'), T.t('engine.later')]);
+  if (!live()) return 'stop';
+  if (r === 0) {
+    await copy(engine, T.t('real.ingestPrompt', { root }));
+    return 'wait';
+  }
+  if (r === 1) {
+    setMode(engine, 'paste');
+    return ingestPaste(engine, L.id, live);
+  }
+  await h.say(T.t('engine.laterOk'));
+  return 'stop';
+}
+
+async function settle(engine, step, L, live) {
+  const T = engine.T;
+  const v = engine.progress.vars;
+  if (v.ingestDone) return;
+  const since = (v.ingestAt || Date.now()) - 2000;
+  const touched = wikiNotes(engine.plugin).filter((f) => Math.max(f.stat.ctime, f.stat.mtime) >= since);
+  const made = touched.filter((f) => f.stat.ctime >= since);
+  // 노트에 적힌 재료는 요리한 것으로 저절로 센다. AI 가 재료 이름을 하나도 안 적었으면 이번에 넘긴 재료를 다 요리한 걸로 본다
+  const left = new Set((await freshRaws(engine.plugin)).map((r) => r.rel));
+  const cooking = v.cooking || [];
+  if (cooking.length && cooking.every((r) => left.has(r)) && touched.length) markIngested(engine.plugin, cooking);
+  v.ingestDone = true;
+  const first = made[0] || touched[0];
+  if (first) await engine.openNote(first.path);
+  if (!live()) return 'stop';
+  engine.host.fx({ type: 'confetti' });
+  await engine.host.say(T.t('real.settled', { a: made.length, b: touched.length - made.length }), { kind: 'cheer' });
 }
 
 async function promptCards(engine, step, L, live) {
   const T = engine.T;
   const h = engine.host;
+  // 복붙으로 쓰는 AI 는 볼트를 못 읽어서 "위키를 읽고…" 문장이 소용없다. 노트까지 묶어 주는 "내 위키" 버튼을 알려 준다
+  if (modeOf(engine) !== 'folder') {
+    await engine.plugin.openMap();
+    await h.card(T.t('hub.introTitle'), T.t('hub.introBody'), [T.t('replay.ok')]);
+    return live() ? undefined : 'stop';
+  }
   const root = engine.practice.root();
   const cards = [1, 2, 3].map((n) => ({ label: T.t(`real.card${n}`), text: T.t(`real.card${n}Text`, { root }) }));
   for (;;) {
     const r = await h.card(T.t('real.cardsTitle'), T.t('real.cardsBody'), [...cards.map((c) => c.label), T.t('replay.close')]);
     if (!live()) return 'stop';
-    if (r < 0 || r >= cards.length) return;
+    if (r == null || r < 0 || r >= cards.length) return;
     await copy(engine, cards[r].text);
     await sleep(600);
   }
 }
 
-const KINDS = { askMode, folderGuide, ingest, promptCards };
+/* ── 졸업 뒤: 내 위키 ── */
+
+const OWNER = { id: 'hub' };
+
+// 마지막 한 번만 되돌릴 수 있게 새로 적기 시작한다
+function begin(engine) {
+  if (engine.plugin.state.snapshots) delete engine.plugin.state.snapshots.hub;
+}
+
+async function ensureMode(engine, live) {
+  if (!modeOf(engine)) {
+    if ((await askMode(engine)) === 'stop' || !live()) return false;
+    if (modeOf(engine) === 'folder' && (await folderGuide(engine, null, OWNER, live)) === 'stop') return false;
+  }
+  return live();
+}
+
+// 요리: B8 과 같은 단계를 그대로 돈다
+async function cook(engine) {
+  const { COOK } = require('./lessons/courseB');
+  return engine.runJob('cook', async (live) => {
+    if (!(await freshRaws(engine.plugin)).length) return void (await engine.host.say(engine.T.t('real.noFresh')));
+    if (!(await ensureMode(engine, live))) return;
+    begin(engine);
+    for (const s of COOK) {
+      const r = await engine.runStep(s, OWNER, live);
+      if (!live() || r === 'stop') return;
+    }
+    engine.plugin.habit.cooked();
+  });
+}
+
+async function ask(engine) {
+  const T = engine.T;
+  return engine.runJob('ask', async (live) => {
+    if (!(await ensureMode(engine, live))) return;
+    const q = await engine.plugin.askPaste({ title: T.t('hub.askTitle'), help: T.t('hub.askHelp'), placeholder: T.t('hub.askPlaceholder'), apply: T.t('hub.askGo'), rows: 3 });
+    if (!live() || q == null) return;
+    const question = q.trim();
+    if (modeOf(engine) === 'folder') {
+      const text = T.t('real.askPrompt', { root: engine.practice.root(), q: question });
+      if (await copyCard(engine, T.t('hub.askTitle'), T.t('hub.askFolderBody'), text, live)) await engine.host.say(T.t('hub.askFolderSay'));
+      return;
+    }
+    if (!(await copyCard(engine, T.t('hub.askTitle'), T.t('hub.askPasteBody'), await prompt(engine, 'query', { question }), live))) return;
+    const i = await engine.host.ask(T.t('hub.askKeep'), [T.t('hub.askSave'), T.t('hub.askDone')]);
+    if (!live() || i !== 0) return;
+    const text = await receive(engine, { help: T.t('hub.askSaveHelp'), apply: T.t('hub.askSave') }, live);
+    if (text == null) return;
+    // 물어보기는 답변 폴더에만 쓴다
+    const parsed = clipboard.parse(text, engine.practice.root());
+    const files = parsed ? parsed.files.filter((f) => f.path.startsWith('wiki/answers/')) : [];
+    const name = question.replace(/[\\/:*?"<>|#^[\]\n]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) || localStamp();
+    begin(engine);
+    const n = await applyFiles(engine, files.length ? files : [{ path: `wiki/answers/${name}.md`, content: `# ${question}\n\n${text.trim()}\n` }], () => `query · ${question.replace(/\s+/g, ' ')} → ${files.length ? files.map((f) => base(f.path)).join(', ') : name}`, 'hub', live);
+    if (live() && n) await engine.host.say(T.t('replay.saved'));
+  });
+}
+
+async function clean(engine) {
+  const T = engine.T;
+  return engine.runJob('clean', async (live) => {
+    if (!wikiNotes(engine.plugin).length) return void (await engine.host.say(T.t('hub.noNotes')));
+    if (!(await ensureMode(engine, live))) return;
+    if (modeOf(engine) === 'folder') {
+      if (await copyCard(engine, T.t('hub.cleanTitle'), T.t('hub.cleanFolderBody'), T.t('real.card3Text', { root: engine.practice.root() }), live)) await engine.host.say(T.t('hub.cleanFolderSay'));
+      return;
+    }
+    if (!(await copyCard(engine, T.t('hub.cleanTitle'), T.t('hub.cleanPasteBody'), await prompt(engine, 'lint'), live))) return;
+    const text = await receive(engine, { help: T.t('hub.cleanHelp') }, live);
+    if (text == null) return;
+    const parsed = clipboard.parse(text, engine.practice.root());
+    if (!parsed || !parsed.files.length) return void (await engine.host.say(T.t('hub.cleanNothing')));
+    begin(engine);
+    const n = await applyFiles(engine, parsed.files, (k) => `lint → ${T.t('real.pages', { n: k })}`, 'hub', live);
+    if (live() && n) await engine.host.say(T.t('hub.cleaned', { n }), { kind: 'cheer' });
+  });
+}
+
+const KINDS = { askMode, folderGuide, ingest, rescue, settle, promptCards };
 
 function run(engine, step, L, live) {
   const f = KINDS[step.real];
@@ -3434,153 +4385,246 @@ function run(engine, step, L, live) {
   return f(engine, step, L, live);
 }
 
-module.exports = { run, KINDS: Object.keys(KINDS), freshRaws, markIngested };
+module.exports = { run, KINDS: Object.keys(KINDS), modeOf, setMode, cook, ask, clean };
 
 };
 
 __defs["core/replay"] = function (module, exports, require) {
-// 체험 모드. LLM 없이, 미리 만들어 둔 결과(core/samples)를 "AI가 지금 쓰는 중"처럼 한 쪽씩 보여 준다.
-// 실전 모드와 같은 승인 모달을 먼저 띄우고, 고양이는 노트북 앞에서 타자를 치며 쪽이 생길 때마다 종이가 wiki 폴더로 날아간다.
+// 체험 모드. LLM 없이, 미리 만들어 둔 결과(core/samples)를 "AI가 지금 쓰는 중"처럼 한 노트씩 보여 준다.
+// 실전 모드와 같은 승인 모달을 먼저 띄우고, 고양이는 노트북 앞에서 타자를 치며 노트가 생길 때마다 종이가 wiki 폴더로 날아간다.
 //  replay: 'raw'    n      재료 n편을 raw/ 에 넣는다 (물고 가는 연출)
 //  replay: 'ingest' stage  n편째까지의 결과를 쓴다
 //  replay: 'query'         질문 3개 중 하나 → 출처 달린 답 → 저장
 //  replay: 'lint'          점검 결과 → 고치기
-//  replay: 'schema'        규칙 한 줄 덧붙이기 → 기존 노트 다시 정리 → 달라진 쪽
+//  replay: 'schema'        규칙 한 줄 덧붙이기 → 기존 노트 다시 정리 → 달라진 노트
+//
+// 볼트에 이미 있는 노트를 다룰 때 (settle):
+//  - 샘플의 같은 판이거나 더 뒤 판이면 그대로 둔다. 마친 레슨을 다시 봐도 위키가 옛날로 돌아가지 않는다
+//  - 사용자나 사용자 AI 가 고친 노트는, 다시 보는 중이면 그대로 두고 처음 듣는 중이면 미리보기에 "고침"으로 보여 준 뒤 쓴다
+//  - 목차는 줄 단위로 합친다 (사용자가 저장한 답변 줄 같은 것이 사라지지 않게)
 'use strict';
 const { samples } = require('./samples');
+const wikiindex = require('./wikiindex');
+const { base } = require('./raws');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const base = (p) => String(p).split('/').pop().replace(/\.md$/, '');
+const same = (x) => x;
+const INDEX_PATH = 'practice:wiki/index.md';
 
-async function confirm(engine, items) {
-  const text = (o) => engine.text(o);
-  const fresh = items.filter((w) => w.op !== 'append');
-  if (!fresh.length) return true;
-  const ok = await engine.plugin.confirmWrites(fresh.map((w) => engine.practice.describe(w, text)));
-  if (!ok) await engine.host.say(engine.T.t('engine.declined'), { ms: 4000 });
-  return ok;
+// 샘플의 그 노트가 거쳐 가는 판들 (먼저 쓰는 것부터)
+function versions(S, path) {
+  return [...S.STAGES[1], ...S.STAGES[2], ...S.STAGES[3], ...S.LINT.fix, ...S.SCHEMA.after].filter((w) => w.op === 'put' && w.path === path).map((w) => w.content.trim());
 }
 
-// 쪽을 하나씩 쓰면서 고양이가 타자를 치고 종이를 날린다
+// 노트들을 남겨 두고 다시 듣는 중인가
+const again = (engine, L) => engine.progress.finished.includes(L.id) || !!engine.progress.keepNotes;
+
+// 이미 있는 노트(cur)에 이 쓰기를 어떻게 할까: 그대로 둘 거면 null, 쓸 거면 쓸 내용
+function settle(engine, S, w, cur, L) {
+  const now = cur.trim();
+  if (now === w.content.trim()) return null;
+  const all = versions(S, w.path);
+  const want = all.lastIndexOf(w.content.trim());
+  if (w.path === INDEX_PATH) {
+    const names = new Set(wikiindex.entries(cur).map((e) => e.target));
+    const covers = (v) => wikiindex.entries(v).every((e) => names.has(e.target));
+    // 이 판보다 뒤 판의 줄이 다 있거나, 줄이 더 많은 채로 이 판을 다 담고 있으면 이미 지나온 자리다
+    const later = all.slice(want + 1).some((v) => covers(v) && wikiindex.entries(v).length > wikiindex.entries(w.content).length);
+    if (later || (again(engine, L) && covers(w.content))) return null;
+    const { vault } = engine.app;
+    const wiki = engine.path('practice:wiki') + '/';
+    const alive = (name) => vault.getMarkdownFiles().some((f) => f.path.startsWith(wiki) && f.basename === name);
+    const merged = wikiindex.merge(cur, w.content, alive);
+    return merged.trim() === now ? null : merged;
+  }
+  const have = all.lastIndexOf(now);
+  if (have >= 0) return have >= want ? null : w.content;
+  return again(engine, L) ? null : w.content;
+}
+
+// 샘플 쓰기들을 지금 볼트에 맞춘다 → [{ op, path, content, keep }]. keep 이면 연출만 하고 쓰지 않는다
+async function fit(engine, S, items, L) {
+  const { vault } = engine.app;
+  const out = [];
+  for (const w of items) {
+    const o = { op: w.op, path: w.path, content: engine.content(w.content || ''), keep: false };
+    const f = vault.getAbstractFileByPath(engine.path(w.path));
+    if (w.op === 'append') o.keep = !f || (await engine.contains(engine.path(w.path), o.content));
+    else if (f) {
+      const c = settle(engine, S, o, await vault.read(f), L);
+      if (c == null) o.keep = true;
+      else o.content = c;
+    }
+    out.push(o);
+  }
+  return out;
+}
+
+const confirm = (engine, items, live) => engine.confirm(items.filter((w) => !w.keep).map((w) => engine.practice.describe(w, same)), live);
+
+// 노트를 하나씩 쓰면서 고양이가 타자를 치고 종이를 날린다 → { made, changed, kept }
 async function cook(engine, L, items, live) {
   const h = engine.host;
   const T = engine.T;
-  const text = (o) => engine.text(o);
+  const { vault } = engine.app;
   const to = await h.locate(engine.anchor('folder:practice:wiki'));
+  const n = { made: 0, changed: 0, kept: 0 };
   h.mood('busy');
-  let n = 0;
   for (const w of items) {
     if (!live()) break;
     if (w.op === 'put') {
       h.clearBubbles();
-      h.say(T.t('replay.writing', { name: base(w.path) }), { ms: 1400, kind: 'status' });
+      h.say(T.t(w.keep ? 'replay.reading' : 'replay.writing', { name: base(w.path) }), { ms: 1400, kind: 'status' });
       await sleep(900);
-      if (to) h.fx({ type: 'paper', to: { x: to.x, y: to.y }, ms: 800 });
-      n++;
+      if (!live()) break;
+      if (to && !w.keep) h.fx({ type: 'paper', to: { x: to.x, y: to.y }, ms: 800 });
+      n[w.keep ? 'kept' : vault.getAbstractFileByPath(engine.path(w.path)) ? 'changed' : 'made']++;
     }
-    await engine.practice.apply(w, L.id, text);
+    if (!w.keep) await engine.practice.apply(w, L.id, same);
     if (w.op === 'put') await sleep(500);
   }
   engine.checks.feed();
+  if (!live()) return n;
   h.mood('idle');
   h.clearBubbles();
   return n;
 }
 
+// 이 레슨에서 요리한 재료를 적어 둔다 (실전 모드가 다시 묶지 않게. 되돌리면 같이 풀린다)
+function markCooked(engine, L, rel) {
+  const st = engine.plugin.state;
+  if ((st.ingested || []).includes(rel)) return;
+  st.ingested = [...(st.ingested || []), rel];
+  const snap = engine.practice.snapshot(L.id);
+  snap.ingested = [...(snap.ingested || []), rel];
+}
+
 async function raw(engine, step, L, live) {
-  const S = samples(engine.T.lang);
-  const r = S.RAW[step.n - 1];
-  const w = { op: 'put', path: 'practice:raw/' + r.name, content: r.content };
-  if (!(await confirm(engine, [w]))) return 'stop';
+  const r = samples(engine.lang).RAW[step.n - 1];
+  const path = 'practice:raw/' + r.name;
+  // 재료는 사용자 것이다. 이미 있으면 (고쳤더라도) 건드리지 않는다
+  const w = { op: 'put', path, content: r.content, keep: !!engine.app.vault.getAbstractFileByPath(engine.path(path)) };
+  if (!(await confirm(engine, [w], live))) return 'stop';
   if (step.carry !== false) await engine.host.carry(engine.anchor(step.from || 'editor'), engine.anchor('folder:practice:raw'));
   if (!live()) return 'stop';
-  await engine.practice.apply(w, L.id, (o) => engine.text(o));
+  if (!w.keep) await engine.practice.apply(w, L.id, same);
   engine.checks.feed();
 }
 
 async function ingest(engine, step, L, live) {
-  const S = samples(engine.T.lang);
-  const items = S.STAGES[step.stage];
-  if (!(await confirm(engine, items))) return 'stop';
+  const S = samples(engine.lang);
+  const T = engine.T;
+  const items = await fit(engine, S, S.STAGES[step.stage], L);
+  if (!(await confirm(engine, items, live))) return 'stop';
   const n = await cook(engine, L, items, live);
   if (!live()) return 'stop';
-  // 이 재료는 요리했다 (실전 모드가 다시 묶지 않게)
-  const st = engine.plugin.state;
-  st.ingested = [...new Set([...(st.ingested || []), 'raw/' + S.RAW[step.stage - 1].name])];
-  await engine.host.say(engine.T.t('replay.ingestDone', { n }), { kind: 'cheer' });
+  markCooked(engine, L, 'raw/' + S.RAW[step.stage - 1].name);
+  if (n.made + n.changed === 0) await engine.host.say(T.t('replay.kept'));
+  else await engine.host.say(T.t(n.changed ? 'replay.ingestDone' : 'replay.ingestDoneNew', { a: n.made, b: n.changed }), { kind: 'cheer' });
 }
 
-// 질문 셋 중 하나 → 출처 달린 답 → 저장. 보고 나면 다시 목록으로 (다른 것도 물어볼 수 있게). "넘어가기"로 끝
+// 답을 위키에 저장한다: 답변 노트 + 목차 한 줄 + 작업 기록 한 줄
+async function saveAnswer(engine, S, q, L) {
+  const { practice } = engine;
+  const src = S.SOURCES_WORD;
+  await practice.apply({ op: 'put', path: 'practice:' + q.save, content: `# ${q.q}\n\n${q.a}\n\n${src}:\n${q.sources.map((p) => `- [[${base(p)}]]`).join('\n')}\n` }, L.id, same);
+  const f = engine.app.vault.getAbstractFileByPath(engine.path(INDEX_PATH));
+  if (f) {
+    const cur = await engine.app.vault.read(f);
+    const next = wikiindex.add(cur, S.ANSWERS_HEAD, base(q.save));
+    if (next !== cur) await practice.apply({ op: 'put', path: INDEX_PATH, content: next }, L.id, same);
+  }
+  const line = `- query · ${q.q} → ${base(q.save)}\n`;
+  const log = 'practice:' + S.PATHS.LOG;
+  if (engine.app.vault.getAbstractFileByPath(engine.path(log)) && !(await engine.contains(engine.path(log), line))) await practice.apply({ op: 'append', path: log, content: line }, L.id, same);
+  engine.checks.feed();
+}
+
+// 질문 셋 중 하나 → 출처 달린 답 → 저장. 보고 나면 다시 목록으로 (다른 것도 물어볼 수 있게). "넘어가기"로 끝.
+// 셋 중 하나(none)는 위키가 아직 모르는 질문이다. 지어내지 않고 "없다"고 하는 것까지가 물어보기(query)다
 async function query(engine, step, L, live) {
-  const S = samples(engine.T.lang);
+  const S = samples(engine.lang);
   const h = engine.host;
   const T = engine.T;
   const seen = new Set();
   for (;;) {
     h.clearBubbles();
-    const i = await h.card(T.t('replay.queryTitle'), T.t('replay.queryIntro'), [...S.QUERY.map((q, k) => (seen.has(k) ? '✓ ' : '') + q.q), T.t('engine.skip')]);
+    const i = await h.card(T.t('replay.queryTitle'), T.t('replay.queryIntro'), [...S.QUERY.map((q, k) => (seen.has(k) ? '✓ ' : '') + q.q), T.t(seen.size ? 'replay.queryDone' : 'engine.skip')]);
     if (!live()) return 'stop';
     if (i < 0 || i >= S.QUERY.length) return;
     seen.add(i);
     const q = S.QUERY[i];
     h.mood('busy');
     await sleep(1200);
-    h.mood('idle');
-    const body = `${q.a}\n\n${T.t('replay.sources')}: ${q.sources.map((p) => `[[${base(p)}]]`).join(' · ')}`;
-    const r = await h.card(q.q, body, [T.t('replay.save'), T.t('engine.back')]);
     if (!live()) return 'stop';
-    if (r === 0) {
-      const content = `# ${q.q}\n\n${q.a}\n\n${T.t('replay.sources')}:\n${q.sources.map((p) => `- [[${base(p)}]]`).join('\n')}\n`;
-      await engine.practice.apply({ op: 'put', path: 'practice:' + q.save, content }, L.id, (o) => engine.text(o));
-      await engine.practice.apply({ op: 'append', path: 'practice:' + S.PATHS.LOG, content: `- query · ${q.q} → ${base(q.save)}\n` }, L.id, (o) => engine.text(o));
-      engine.checks.feed();
+    h.mood('idle');
+    if (q.none && !engine.app.vault.getAbstractFileByPath(engine.path('practice:' + q.needs))) {
+      await h.card(q.q, q.none, [T.t('engine.back')]);
+      if (!live()) return 'stop';
+      continue;
+    }
+    const saved = !!engine.app.vault.getAbstractFileByPath(engine.path('practice:' + q.save));
+    const body = `${q.a}\n\n${T.t('replay.sources')}: ${q.sources.map((p) => `[[${base(p)}]]`).join(' · ')}`;
+    const r = await h.card(q.q, body, saved ? [T.t('engine.back')] : [T.t('replay.save'), T.t('engine.back')]);
+    if (!live()) return 'stop';
+    if (!saved && r === 0) {
+      await saveAnswer(engine, S, q, L);
       h.act('tbagin');
       await sleep(2300);
-      await h.say(T.t('replay.saved'), { ms: 4000 });
+      if (!live()) return 'stop';
+      await h.say(T.t('replay.saved'));
+      if (!live()) return 'stop';
     }
   }
 }
 
 async function lint(engine, step, L, live) {
-  const S = samples(engine.T.lang);
+  const S = samples(engine.lang);
   const h = engine.host;
   const T = engine.T;
   // 돋보기로 바닥을 훑다가 종이 두 장을 비교하고 "!"
   h.prop('magnify', true);
   await sleep(3300);
+  if (!live()) return 'stop';
   h.prop('magnify', false);
   h.act('tcompare');
   await sleep(2500);
+  if (!live()) return 'stop';
   const body = S.LINT.findings.map((f, i) => `${i + 1}. ${f.text}`).join('\n\n');
   const r = await h.card(T.t('replay.lintTitle'), body, [T.t('replay.fix'), T.t('replay.lintLater')]);
   if (!live()) return 'stop';
   if (r !== 0) return;
-  if (!(await confirm(engine, S.LINT.fix))) return 'stop';
-  await cook(engine, L, S.LINT.fix, live);
+  const items = await fit(engine, S, S.LINT.fix, L);
+  if (!(await confirm(engine, items, live))) return 'stop';
+  const n = await cook(engine, L, items, live);
   if (!live()) return 'stop';
-  await h.say(T.t('replay.fixed'), { kind: 'cheer' });
+  await h.say(T.t(n.made + n.changed ? 'replay.fixed' : 'replay.kept'), { kind: 'cheer' });
 }
 
 async function schema(engine, step, L, live) {
-  const S = samples(engine.T.lang);
+  const S = samples(engine.lang);
   const h = engine.host;
   const T = engine.T;
-  const rule = { op: 'append', path: 'practice:AGENTS.md', content: S.SCHEMA.rule };
-  const ok = await engine.plugin.confirmWrites([{ ...engine.practice.describe(rule, (o) => engine.text(o)), op: 'append' }]);
-  if (!ok) {
-    await h.say(T.t('engine.declined'), { ms: 4000 });
-    return 'stop';
+  const rule = await fit(engine, S, [{ op: 'append', path: 'practice:AGENTS.md', content: S.SCHEMA.rule }], L);
+  if (!(await confirm(engine, rule, live))) return 'stop';
+  if (!rule[0].keep) {
+    await engine.practice.apply(rule[0], L.id, same);
+    engine.checks.feed();
   }
-  await engine.practice.apply(rule, L.id, (o) => engine.text(o));
-  engine.checks.feed();
   h.act('tsticknote');
   await sleep(2400);
-  await h.say(T.t('replay.ruleAdded'), { ms: 3500 });
   if (!live()) return 'stop';
-  if (!(await confirm(engine, S.SCHEMA.after))) return 'stop';
-  await cook(engine, L, S.SCHEMA.after, live);
+  await h.say(T.t('replay.ruleAdded'));
   if (!live()) return 'stop';
-  const changed = S.SCHEMA.after.filter((w) => w.op === 'put').map((w) => `- [[${base(w.path)}]]`).join('\n');
+  // "기존 노트를 다시 정리"하는 일이라 없는 노트는 만들지 않는다 (B6 에서 고치기를 미뤘으면 ingest 노트가 없다)
+  const { vault } = engine.app;
+  const exist = S.SCHEMA.after.filter((w) => vault.getAbstractFileByPath(engine.path(w.path)));
+  const count = exist.filter((w) => w.op === 'put').length;
+  const items = await fit(engine, S, exist.map((w) => (w.op === 'append' ? { ...w, content: w.content.replace('{changed}', count) } : w)), L);
+  if (!(await confirm(engine, items, live))) return 'stop';
+  await cook(engine, L, items, live);
+  if (!live()) return 'stop';
+  const changed = items.filter((w) => w.op === 'put').map((w) => `- [[${base(w.path)}]]`).join('\n');
   await h.card(T.t('replay.schemaTitle'), `${T.t('replay.schemaBody')}\n\n${changed}`, [T.t('replay.ok')]);
 }
 
@@ -3592,7 +4636,37 @@ function run(engine, step, L, live) {
   return f(engine, step, L, live);
 }
 
-module.exports = { run, KINDS: Object.keys(KINDS) };
+module.exports = { run, settle, versions, KINDS: Object.keys(KINDS) };
+
+};
+
+__defs["core/review"] = function (module, exports, require) {
+// 복습 상자. 레슨의 퀴즈를 하루 · 사흘 · 일주일 · 보름 · 한 달 뒤에 다시 묻는다. 한 번에 맞히면 다음 상자로, 틀리면 처음 상자로.
+// 상자는 progress.quiz = { 레슨 id: { box, due: 'YYYY-MM-DD' } }. 한 번도 안 푼 문제(건너뛴 레슨)는 묻지 않는다.
+'use strict';
+
+const GAPS = [1, 3, 7, 15, 30];
+
+function next(prev, ok, localDay) {
+  if (!ok) return { box: 0, due: localDay() };
+  const box = Math.min((prev ? prev.box : 0) + 1, GAPS.length);
+  return { box, due: localDay(GAPS[box - 1]) };
+}
+
+const quizOf = (L) => {
+  const s = L.steps.find((x) => x.quiz);
+  return s ? s.quiz : null;
+};
+
+// 오늘 물을 것 [{ L, quiz }]. 자주 틀린(상자가 낮은) 것부터
+function due(quiz, lessons, today = require('./day').localDay()) {
+  return lessons
+    .filter((L) => quiz[L.id] && quiz[L.id].due <= today && quizOf(L))
+    .map((L) => ({ L, quiz: quizOf(L) }))
+    .sort((a, b) => quiz[a.L.id].box - quiz[b.L.id].box || (quiz[a.L.id].due < quiz[b.L.id].due ? -1 : 1));
+}
+
+module.exports = { next, due, quizOf, GAPS };
 
 };
 
@@ -3875,6 +4949,25 @@ One line for each note in the wiki. The AI updates it on every ingest, and reads
 `),
 ];
 
+const INDEX3 = `# Contents (index.md)
+
+One line for each note in the wiki. The AI updates it on every ingest, and reads it first when you ask a question.
+
+## Summaries (sources)
+- [[01-What a personal wiki is]] — a second brain you write down outside your head and take back out
+- [[02-Why everyone fails]] — collecting mistaken for knowing, a big system, maintenance by hand
+- [[03-How to make the AI do it]] — split into raw/wiki, then ingest · query · lint
+
+## Concepts
+- [[Personal wiki]] — write down + link. The goal is getting it back
+- [[Getting it back]] — saved but can't find it = gone
+- [[Daily log]] — one line a day
+- [[Collector's fallacy]] — collecting ≠ knowing
+- [[Maintenance]] — where a personal wiki really dies
+- [[LLM wiki]] — a personal wiki that an AI maintains
+- [[Graph view]] — links as dots and lines
+`;
+
 // ── 3편까지 (Daily log 가 1편과 어긋나고, Graph view 노트는 아무도 링크하지 않는다 → B6 lint 거리) ──
 const STAGE3 = [
   put(
@@ -3893,29 +4986,13 @@ const STAGE3 = [
   put(C_LLMW, N.llmw3()),
   put(C_GRAPH, N.graph()),
   put(C_DAILY, N.daily3()),
-  put(INDEX, `# Contents (index.md)
-
-One line for each note in the wiki. The AI updates it on every ingest, and reads it first when you ask a question.
-
-## Summaries (sources)
-- [[01-What a personal wiki is]] — a second brain you write down outside your head and take back out
-- [[02-Why everyone fails]] — collecting mistaken for knowing, a big system, maintenance by hand
-- [[03-How to make the AI do it]] — split into raw/wiki, then ingest · query · lint
-
-## Concepts
-- [[Personal wiki]] — write down + link. The goal is getting it back
-- [[Getting it back]] — saved but can't find it = gone
-- [[Daily log]] — one line a day
-- [[Collector's fallacy]] — collecting ≠ knowing
-- [[Maintenance]] — where a personal wiki really dies
-- [[LLM wiki]] — a personal wiki that an AI maintains
-- [[Graph view]] — links as dots and lines
-`),
+  put(INDEX, INDEX3),
   append(LOG, `- ingest · ${R3} → 1 summary, 2 new concepts (LLM wiki · Graph view), Daily log note updated, contents updated
 `),
 ];
 
 // ── B5 물어보기 ──
+// 출처와 답 속 [[링크]] 는 2편까지 요리한 위키에 있는 노트만 쓴다 (tests/run.js 가 본다)
 const QUERY = [
   {
     q: 'Why do personal wikis fail?',
@@ -3925,20 +5002,27 @@ const QUERY = [
 2. **A big system** — twelve folders, thirty tags. You hesitate every time you add something, and the more you hesitate, the less you add.
 3. **Maintenance by hand** — sorting, linking and summarizing pile up every day. You can keep it up for a week, but not for a month ([[Maintenance]]).
 
-So do it the other way around: a tiny system, add things any old way, and let the AI tidy up ([[LLM wiki]]).`,
+So do it the other way around: a tiny system, add things any old way, and let the AI tidy up ([[Personal wiki]]).`,
     sources: [SUM2, C_COLL, C_MAINT],
     save: 'wiki/answers/Why personal wikis fail.md',
   },
   {
     q: 'What do I do every day?',
-    a: `Just one thing: the [[Daily log]]. Write down what you did · what you learned · a memo, any way you like.
+    a: `Just one thing: the [[Daily log]]. Write down what you did · what you learned · a memo, three lines a day, any way you like. The format doesn't matter.
 
-How many lines depends on the ingredient — article 1 says three lines, article 3 says one line. Both agree on "a little, every day". Everything else (sorting, linking, summarizing) is done by the AI ([[LLM wiki]]).`,
-    sources: [C_DAILY, SUM1, SUM3],
+Sorting, linking and summarizing — the [[Maintenance]] — pile up every day and wear people out. Leave that to the AI.`,
+    sources: [C_DAILY, SUM1, C_MAINT],
     save: 'wiki/answers/What to do every day.md',
   },
   {
     q: 'What exactly do I have the AI do?',
+    // 3편(B6 에서 넣는 재료)을 요리하기 전에는 위키가 모르는 질문이다. SUM3 이 생기면 아래 답을 한다
+    needs: SUM3,
+    none: `**The wiki doesn't have it.**
+
+I read the contents (index.md) and the related notes. They say to leave the linking to the AI, but nothing says **what** to have it do or **how**. So instead of making something up, I'm telling you it isn't there.
+
+Add an ingredient (a file in the raw folder) that covers it, cook (ingest) it, and I'll be able to answer from then on.`,
     a: `Three things ([[LLM wiki]]).
 
 1. **ingest** — when a new ingredient lands in raw, read it, write or update wiki notes, and update the contents (index) and the work log (log).
@@ -3951,6 +5035,9 @@ The rules live in one file, AGENTS.md, and the AI reads it first every time.`,
   },
 ];
 
+// 청소 뒤의 목차: 매일 기록 한 줄이 바뀌고 ingest 가 들어온다
+const INDEX_FIX = INDEX3.replace('- [[Daily log]] — one line a day\n', '- [[Daily log]] — a little, every day (three lines or one)\n') + '- [[ingest]] — read new ingredients and update the wiki\n';
+
 // ── B6 위키 청소 ──
 const LINT = {
   findings: [
@@ -3962,6 +5049,7 @@ const LINT = {
     put(C_DAILY, N.dailyFix()),
     put(C_LLMW, N.llmwFix()),
     put(C_INGEST, N.ingest()),
+    put(INDEX, INDEX_FIX),
     append(LOG, `- lint → 1 contradiction resolved (Daily log: three lines vs one line), 1 orphan linked (Graph view), 1 missing concept added (ingest)
 `),
   ],
@@ -3983,12 +5071,12 @@ const SCHEMA = {
     put(C_LLMW, N.llmwFix('On the weekend, you drop this week\'s memos into raw and just say "ingest this". On Monday, you ask the tidy wiki "What did we decide last week?"')),
     put(C_GRAPH, N.graph('You open the Graph view and see lots of lines crowding into the "Daily log" dot. That means it\'s the central concept the wiki links to most often.')),
     put(C_INGEST, N.ingest('You drop one set of meeting notes into raw and run ingest. One summary note appears, and concept notes like "Schedule" and "Design review" get new content too.')),
-    append(LOG, `- rules changed (Example section in concept notes) → re-tidied existing notes · "## Example" added to 8 concept notes
+    append(LOG, `- rules changed (Example section in concept notes) → re-tidied existing notes · "## Example" added to {changed} concept notes
 `),
   ],
 };
 
-module.exports = { RAW, STAGES: { 1: STAGE1, 2: STAGE2, 3: STAGE3 }, QUERY, LINT, SCHEMA, PATHS: { SUM1, SUM2, SUM3, C_DAILY, C_GRAPH, INDEX, LOG } };
+module.exports = { RAW, STAGES: { 1: STAGE1, 2: STAGE2, 3: STAGE3 }, QUERY, LINT, SCHEMA, SOURCES_HEAD: '## Summaries (sources)', CONCEPTS_HEAD: '## Concepts', ANSWERS_HEAD: '## Answers', SOURCES_WORD: 'Sources', PATHS: { SUM1, SUM2, SUM3, C_DAILY, C_GRAPH, INDEX, LOG } };
 
 };
 
@@ -4284,6 +5372,25 @@ wiki 에 어떤 노트가 있는지 한 줄씩. AI가 ingest 때마다 갱신하
 `),
 ];
 
+const INDEX3 = `# 목차 (index.md)
+
+wiki 에 어떤 노트가 있는지 한 줄씩. AI가 ingest 때마다 갱신하고, 질문을 받으면 제일 먼저 본다.
+
+## 요약 (sources)
+- [[01-개인 위키가 뭔가]] — 머리 밖에 기록해 두고 꺼내 쓰는 두 번째 머리
+- [[02-왜 다들 실패하나]] — 모으기=알기 착각, 거창한 체계, 사람이 하는 유지보수
+- [[03-AI한테 시키는 법]] — raw/wiki 로 나누고 ingest · query · lint
+
+## 개념 (concepts)
+- [[개인 위키]] — 기록하기 + 잇기. 목적은 꺼내 쓰기
+- [[꺼내 쓰기]] — 저장만 하고 못 찾으면 없는 것
+- [[매일 기록]] — 하루 한 줄
+- [[수집가의 오류]] — 모으는 것 ≠ 아는 것
+- [[유지보수]] — 개인 위키가 죽는 진짜 자리
+- [[LLM 위키]] — AI가 유지보수하는 개인 위키
+- [[그래프 뷰]] — 링크를 점과 선으로
+`;
+
 // ── 3편까지 (매일 기록이 1편과 어긋나고, 그래프 뷰 노트는 아무도 링크하지 않는다 → B6 lint 거리) ──
 const STAGE3 = [
   put(
@@ -4302,29 +5409,13 @@ const STAGE3 = [
   put(C_LLMW, N.llmw3()),
   put(C_GRAPH, N.graph()),
   put(C_DAILY, N.daily3()),
-  put(INDEX, `# 목차 (index.md)
-
-wiki 에 어떤 노트가 있는지 한 줄씩. AI가 ingest 때마다 갱신하고, 질문을 받으면 제일 먼저 본다.
-
-## 요약 (sources)
-- [[01-개인 위키가 뭔가]] — 머리 밖에 기록해 두고 꺼내 쓰는 두 번째 머리
-- [[02-왜 다들 실패하나]] — 모으기=알기 착각, 거창한 체계, 사람이 하는 유지보수
-- [[03-AI한테 시키는 법]] — raw/wiki 로 나누고 ingest · query · lint
-
-## 개념 (concepts)
-- [[개인 위키]] — 기록하기 + 잇기. 목적은 꺼내 쓰기
-- [[꺼내 쓰기]] — 저장만 하고 못 찾으면 없는 것
-- [[매일 기록]] — 하루 한 줄
-- [[수집가의 오류]] — 모으는 것 ≠ 아는 것
-- [[유지보수]] — 개인 위키가 죽는 진짜 자리
-- [[LLM 위키]] — AI가 유지보수하는 개인 위키
-- [[그래프 뷰]] — 링크를 점과 선으로
-`),
+  put(INDEX, INDEX3),
   append(LOG, `- ingest · ${R3} → 요약 1, 개념 2 새로 (LLM 위키 · 그래프 뷰), 매일 기록 노트 갱신, 목차 갱신
 `),
 ];
 
 // ── B5 물어보기 ──
+// 출처와 답 속 [[링크]] 는 2편까지 요리한 위키에 있는 노트만 쓴다 (tests/run.js 가 본다)
 const QUERY = [
   {
     q: '개인 위키는 왜 실패해?',
@@ -4334,20 +5425,27 @@ const QUERY = [
 2. **거창한 체계** — 폴더 열두 개, 태그 서른 개. 넣을 때마다 고민이 늘고, 고민이 늘면 안 넣어.
 3. **사람이 하는 유지보수** — 분류·잇기·요약은 매일 쌓여. 일주일은 되고 한 달은 안 돼 ([[유지보수]]).
 
-그래서 거꾸로 하면 돼: 체계는 최소, 넣기는 아무렇게나, 정리는 AI에게 ([[LLM 위키]]).`,
+그래서 거꾸로 하면 돼: 체계는 최소, 넣기는 아무렇게나, 정리는 AI에게 ([[개인 위키]]).`,
     sources: [SUM2, C_COLL, C_MAINT],
     save: 'wiki/answers/개인 위키는 왜 실패해.md',
   },
   {
     q: '매일 할 일은 뭐야?',
-    a: `딱 하나, [[매일 기록]]이야. 한 일 · 알게 된 것 · 메모를 아무렇게나 기록해.
+    a: `딱 하나, [[매일 기록]]이야. 한 일 · 알게 된 것 · 메모를 하루 세 줄, 아무렇게나 기록해. 형식은 상관없어.
 
-몇 줄이냐는 재료마다 말이 달라 — 1편은 세 줄, 3편은 한 줄. 공통점은 "적게, 매일". 나머지(분류·잇기·요약)는 전부 AI가 해 ([[LLM 위키]]).`,
-    sources: [C_DAILY, SUM1, SUM3],
+분류 · 잇기 · 요약 같은 [[유지보수]]는 매일 쌓여서 사람이 하면 금방 지쳐. 그건 AI에게 맡겨.`,
+    sources: [C_DAILY, SUM1, C_MAINT],
     save: 'wiki/answers/매일 할 일.md',
   },
   {
     q: 'AI한테는 정확히 뭘 시켜?',
+    // 3편(B6 에서 넣는 재료)을 요리하기 전에는 위키가 모르는 질문이다. SUM3 이 생기면 아래 답을 한다
+    needs: SUM3,
+    none: `**위키에 없어.**
+
+목차(index.md)와 관련 노트를 읽어 봤는데, 잇는 일을 AI에게 맡긴다는 말만 있고 AI에게 **무엇을 어떻게** 시키는지는 어디에도 없어. 그래서 지어내지 않고 "없다"고 말할게.
+
+그 내용이 담긴 재료(raw 폴더 속 파일)를 하나 넣고 요리(ingest)하면, 그때부터 답할 수 있어.`,
     a: `세 가지야 ([[LLM 위키]]).
 
 1. **ingest** — raw에 새 재료가 들어오면 읽고, wiki 노트를 쓰거나 고치고, 목차(index)와 작업 기록(log)을 갱신.
@@ -4360,6 +5458,9 @@ const QUERY = [
   },
 ];
 
+// 청소 뒤의 목차: 매일 기록 한 줄이 바뀌고 ingest 가 들어온다
+const INDEX_FIX = INDEX3.replace('- [[매일 기록]] — 하루 한 줄\n', '- [[매일 기록]] — 적게, 매일 (세 줄이든 한 줄이든)\n') + '- [[ingest]] — 새 재료를 읽고 wiki 를 고치는 동작\n';
+
 // ── B6 위키 청소 ──
 const LINT = {
   findings: [
@@ -4371,6 +5472,7 @@ const LINT = {
     put(C_DAILY, N.dailyFix()),
     put(C_LLMW, N.llmwFix()),
     put(C_INGEST, N.ingest()),
+    put(INDEX, INDEX_FIX),
     append(LOG, `- lint → 모순 1 (매일 기록: 세 줄 vs 한 줄) 해소, 고아 1 (그래프 뷰) 연결, 빠진 개념 1 (ingest) 추가
 `),
   ],
@@ -4392,12 +5494,12 @@ const SCHEMA = {
     put(C_LLMW, N.llmwFix('주말에 이번 주 메모를 raw 에 넣고 "ingest 해 줘" 한마디만 한다. 월요일엔 정리된 위키에 "지난주에 뭘 결정했지?" 하고 물어본다.')),
     put(C_GRAPH, N.graph('그래프 뷰를 열어 보니 "매일 기록" 점에 선이 잔뜩 몰려 있다. 위키에서 가장 자주 이어지는 중심 개념이라는 뜻이다.')),
     put(C_INGEST, N.ingest('회의록 하나를 raw 에 넣고 ingest 를 시키면, 요약 노트 하나가 생기고 "일정", "디자인 검토" 같은 개념 노트에도 내용이 더해진다.')),
-    append(LOG, `- 규칙 바뀜 (개념 노트에 예시 칸) → 기존 노트 다시 정리 · 개념 노트 8개에 "## 예시" 추가
+    append(LOG, `- 규칙 바뀜 (개념 노트에 예시 칸) → 기존 노트 다시 정리 · 개념 노트 {changed}개에 "## 예시" 추가
 `),
   ],
 };
 
-module.exports = { RAW, STAGES: { 1: STAGE1, 2: STAGE2, 3: STAGE3 }, QUERY, LINT, SCHEMA, PATHS: { SUM1, SUM2, SUM3, C_DAILY, C_GRAPH, INDEX, LOG } };
+module.exports = { RAW, STAGES: { 1: STAGE1, 2: STAGE2, 3: STAGE3 }, QUERY, LINT, SCHEMA, SOURCES_HEAD: '## 요약 (sources)', CONCEPTS_HEAD: '## 개념 (concepts)', ANSWERS_HEAD: '## 답변 (answers)', SOURCES_WORD: '출처', PATHS: { SUM1, SUM2, SUM3, C_DAILY, C_GRAPH, INDEX, LOG } };
 
 };
 
@@ -4680,6 +5782,25 @@ wiki 里有哪些笔记，一行一篇。AI 每次 ingest 都会更新它，被�
 `),
 ];
 
+const INDEX3 = `# 目录（index.md）
+
+wiki 里有哪些笔记，一行一篇。AI 每次 ingest 都会更新它，被提问时最先看这里。
+
+## 摘要（sources）
+- [[01-什么是个人维基]] — 记在脑子外面、拿出来用的第二大脑
+- [[02-为什么大家都失败]] — 把收集当成懂、体系太宏大、维护靠人
+- [[03-怎么让 AI 来做]] — 分成 raw/wiki，再 ingest · query · lint
+
+## 概念（concepts）
+- [[个人维基]] — 记下来 + 连起来。目的是拿出来用
+- [[拿出来用]] — 只存不找，就等于没有
+- [[每日记录]] — 一天一行
+- [[收藏家谬误]] — 收集 ≠ 懂
+- [[维护]] — 个人维基真正死掉的地方
+- [[LLM 维基]] — 由 AI 来维护的个人维基
+- [[关系图谱]] — 把链接画成点和线
+`;
+
 // ── 3편까지 (每日记录이 1편과 어긋나고, 关系图谱 노트는 아무도 링크하지 않는다 → B6 lint 거리) ──
 const STAGE3 = [
   put(
@@ -4698,29 +5819,13 @@ const STAGE3 = [
   put(C_LLMW, N.llmw3()),
   put(C_GRAPH, N.graph()),
   put(C_DAILY, N.daily3()),
-  put(INDEX, `# 目录（index.md）
-
-wiki 里有哪些笔记，一行一篇。AI 每次 ingest 都会更新它，被提问时最先看这里。
-
-## 摘要（sources）
-- [[01-什么是个人维基]] — 记在脑子外面、拿出来用的第二大脑
-- [[02-为什么大家都失败]] — 把收集当成懂、体系太宏大、维护靠人
-- [[03-怎么让 AI 来做]] — 分成 raw/wiki，再 ingest · query · lint
-
-## 概念（concepts）
-- [[个人维基]] — 记下来 + 连起来。目的是拿出来用
-- [[拿出来用]] — 只存不找，就等于没有
-- [[每日记录]] — 一天一行
-- [[收藏家谬误]] — 收集 ≠ 懂
-- [[维护]] — 个人维基真正死掉的地方
-- [[LLM 维基]] — 由 AI 来维护的个人维基
-- [[关系图谱]] — 把链接画成点和线
-`),
+  put(INDEX, INDEX3),
   append(LOG, `- ingest · ${R3} → 摘要 1，新增概念 2（LLM 维基 · 关系图谱），每日记录笔记已更新，目录已更新
 `),
 ];
 
 // ── B5 물어보기 ──
+// 출처와 답 속 [[링크]] 는 2편까지 요리한 위키에 있는 노트만 쓴다 (tests/run.js 가 본다)
 const QUERY = [
   {
     q: '个人维基为什么会失败？',
@@ -4730,20 +5835,27 @@ const QUERY = [
 2. **宏大的体系** — 十二个文件夹、三十个标签。每次放东西都要琢磨，一琢磨就不想放了。
 3. **维护靠人** — 分类、连接、摘要每天都在堆积。一周还行，一个月就不行（[[维护]]）。
 
-所以反过来做就行：体系最小，随手放，整理交给 AI（[[LLM 维基]]）。`,
+所以反过来做就行：体系最小，随手放，整理交给 AI（[[个人维基]]）。`,
     sources: [SUM2, C_COLL, C_MAINT],
     save: 'wiki/answers/个人维基为什么会失败.md',
   },
   {
     q: '每天要做什么？',
-    a: `就一件事：[[每日记录]]。做了什么 · 学到什么 · 备忘，随便记下来就行。
+    a: `就一件事：[[每日记录]]。做了什么 · 学到什么 · 备忘，一天三行，随便记。格式无所谓。
 
-记几行，各篇食材说法不一样 — 第 1 篇说三行，第 3 篇说一行。共同点是“少量、每天”。剩下的（分类、连接、摘要）全部由 AI 来做（[[LLM 维基]]）。`,
-    sources: [C_DAILY, SUM1, SUM3],
+分类、连接、摘要这些[[维护]]每天都在堆积，人来做很快就累了。那些交给 AI。`,
+    sources: [C_DAILY, SUM1, C_MAINT],
     save: 'wiki/answers/每天要做的事.md',
   },
   {
     q: '到底要让 AI 做什么？',
+    // 3편(B6 에서 넣는 재료)을 요리하기 전에는 위키가 모르는 질문이다. SUM3 이 생기면 아래 답을 한다
+    needs: SUM3,
+    none: `**维基里没有。**
+
+我读了目录（index.md）和相关笔记，里面只说把连接的事交给 AI，但没有写要让 AI 做**什么**、**怎么做**。所以我不编造，直接告诉你“没有”。
+
+放进一份讲这个的食材（raw 文件夹里的文件）并烹饪（ingest），从那时起我就能回答了。`,
     a: `三件事（[[LLM 维基]]）。
 
 1. **ingest** — raw 里进来新食材时，读它，写入或修改 wiki 笔记，并更新目录（index）和工作记录（log）。
@@ -4756,6 +5868,9 @@ const QUERY = [
   },
 ];
 
+// 청소 뒤의 목차: 매일 기록 한 줄이 바뀌고 ingest 가 들어온다
+const INDEX_FIX = INDEX3.replace('- [[每日记录]] — 一天一行\n', '- [[每日记录]] — 少量、每天（三行也好，一行也好）\n') + '- [[ingest]] — 读新食材并更新 wiki 的动作\n';
+
 // ── B6 위키 청소 ──
 const LINT = {
   findings: [
@@ -4767,6 +5882,7 @@ const LINT = {
     put(C_DAILY, N.dailyFix()),
     put(C_LLMW, N.llmwFix()),
     put(C_INGEST, N.ingest()),
+    put(INDEX, INDEX_FIX),
     append(LOG, `- lint → 解决矛盾 1（每日记录：三行 vs 一行），连上孤立笔记 1（关系图谱），补上缺失概念 1（ingest）
 `),
   ],
@@ -4788,12 +5904,12 @@ const SCHEMA = {
     put(C_LLMW, N.llmwFix('周末把这一周的备忘放进 raw，只说一句“帮我 ingest”。到了周一，直接问整理好的维基：“上周我们定了什么？”')),
     put(C_GRAPH, N.graph('打开关系图谱，看到“每日记录”这个点上聚了一大堆线。说明它是维基里被连接得最多的核心概念。')),
     put(C_INGEST, N.ingest('把一份会议记录放进 raw，让 AI 做 ingest，就会多出一篇摘要笔记，“日程”“设计评审”这类概念笔记里也会补上内容。')),
-    append(LOG, `- 规则变更（概念笔记加例子栏）→ 重新整理已有笔记 · 8 篇概念笔记加上“## 例子”
+    append(LOG, `- 规则变更（概念笔记加例子栏）→ 重新整理已有笔记 · {changed} 篇概念笔记加上“## 例子”
 `),
   ],
 };
 
-module.exports = { RAW, STAGES: { 1: STAGE1, 2: STAGE2, 3: STAGE3 }, QUERY, LINT, SCHEMA, PATHS: { SUM1, SUM2, SUM3, C_DAILY, C_GRAPH, INDEX, LOG } };
+module.exports = { RAW, STAGES: { 1: STAGE1, 2: STAGE2, 3: STAGE3 }, QUERY, LINT, SCHEMA, SOURCES_HEAD: '## 摘要（sources）', CONCEPTS_HEAD: '## 概念（concepts）', ANSWERS_HEAD: '## 回答（answers）', SOURCES_WORD: '出处', PATHS: { SUM1, SUM2, SUM3, C_DAILY, C_GRAPH, INDEX, LOG } };
 
 };
 
@@ -4982,6 +6098,78 @@ module.exports = { AGENTS, INDEX, LOG, RAW_README };
 
 };
 
+__defs["core/wikiindex"] = function (module, exports, require) {
+// 목차(wiki/index.md) 다루기. 목차를 통째로 다시 쓰는 일이 두 군데 있다: 체험 모드의 다음 단계, 사용자 AI 의 답.
+// 그대로 덮으면 그 사이에 들어온 줄(저장한 답변 등)이 사라진다. 그래서 옛 목차에만 있던 줄을 새 목차의 같은 칸에 되살린다.
+'use strict';
+
+// '- [[노트]] — 설명' 에서 노트 이름 (폴더 · 별칭 · 제목 위치는 뗀다)
+function target(line) {
+  const m = String(line).match(/^\s*[-*]\s.*?\[\[([^\]|#]+)/);
+  return m ? m[1].split('/').pop().trim() : null;
+}
+
+// 목차의 줄들 [{ head: '## 칸 제목', line, target }]
+function entries(text) {
+  let head = '';
+  const out = [];
+  for (const line of String(text || '').split('\n')) {
+    if (/^##\s/.test(line)) head = line.trim();
+    const t = target(line);
+    if (t) out.push({ head, line, target: t });
+  }
+  return out;
+}
+
+// head 칸의 맨 끝에 한 줄 넣는다. 그 칸이 없으면 문서 끝에 새로 만든다
+function insert(text, head, line) {
+  const lines = String(text || '').replace(/\s+$/, '').split('\n');
+  const at = head ? lines.findIndex((l) => l.trim() === head) : -1;
+  if (at < 0) return [...lines, ...(head ? ['', head] : []), line, ''].join('\n');
+  let end = at + 1;
+  while (end < lines.length && !/^##\s/.test(lines[end])) end++;
+  while (end > at + 1 && !lines[end - 1].trim()) end--;
+  lines.splice(end, 0, line);
+  return lines.join('\n') + '\n';
+}
+
+const has = (text, name) => entries(text).some((e) => e.target === name);
+
+// 새 목차 next 에, 옛 목차 cur 에만 있던 줄을 되살린다. keep(노트 이름) 이 거짓이면(이미 지운 노트) 버린다
+function merge(cur, next, keep = () => true) {
+  let out = String(next || '');
+  for (const e of entries(cur)) if (!has(out, e.target) && keep(e.target)) out = insert(out, e.head, e.line);
+  return out;
+}
+
+// 한 줄 더하기 (이미 있으면 그대로). "(아직 비어 있음)" 같은 빈 표시는 지운다
+function add(text, head, name, desc) {
+  if (has(text, name)) return text;
+  const base = String(text || '').replace(/^[(（][^\n]*[)）]\s*$/m, '');
+  return insert(base, head, `- [[${name}]]${desc ? ` — ${desc}` : ''}`);
+}
+
+module.exports = { entries, insert, merge, add, has };
+
+};
+
+__defs["core/written"] = function (module, exports, require) {
+// 사람이 쓴 줄만 센다: 제목(#) 줄과 글머리표만 있는 빈 줄은 뺀다
+'use strict';
+
+function writtenLines(text) {
+  return String(text || '')
+    .replace(/^---\n[\s\S]*?\n---\n/, '') // 맨 위 속성(frontmatter)은 글이 아니다
+    .split('\n')
+    .filter((s) => !/^\s*#/.test(s))
+    .map((s) => s.replace(/^[\s\-*>]+(\[[ xX]\])?\s*/, '').trim())
+    .filter((s) => s.length >= 2);
+}
+
+module.exports = { writtenLines };
+
+};
+
 __defs["plugin/anchors"] = function (module, exports, require) {
 // 옵시디언 UI 요소의 자리를 무대 좌표로 돌려준다. 고양이가 걸어갈 x, 가리킬 y 를 여기서 얻는다.
 //
@@ -4989,7 +6177,7 @@ __defs["plugin/anchors"] = function (module, exports, require) {
 //  'folder:<경로>' 'file:<경로>' : 파일 탐색기의 그 줄 (접혀 있으면 부모를 펼친다)
 //  'graph'                       : 열린 그래프 뷰
 //  'editor'                      : 지금 편집 중인 노트
-//  'ribbon:<aria-label>'         : 왼쪽 리본 아이콘
+//  'ribbon:<aria-label>|<…>'     : 왼쪽 리본 아이콘 (언어마다 다른 이름을 '|' 로)
 //  'statusbar'                   : 상태 표시줄
 //  'sel:<css 선택자>'            : 아무 요소
 //  'x:<숫자>' 또는 숫자          : 무대 x 좌표 그대로
@@ -5075,7 +6263,8 @@ async function locate(app, stage, anchor, quiet = false) {
       break;
     }
     case 'ribbon':
-      el = document.querySelector(`.side-dock-ribbon-action[aria-label="${CSS.escape(arg)}"]`);
+      // 이름을 '|' 로 여럿 적을 수 있다 (옵시디언 화면 언어마다 이름이 다르다)
+      for (const name of arg.split('|')) el = el || document.querySelector(`.side-dock-ribbon-action[aria-label="${CSS.escape(name)}"]`);
       break;
     case 'statusbar':
       el = document.querySelector('.status-bar');
@@ -5117,12 +6306,17 @@ const API = [
   ['bubbleReply', 'send', 'pet:bubble-reply'], // (ask, i) 질문에 대답
   ['cardReply', 'send', 'pet:card-reply'], // (id, i) 카드 버튼
   ['arrived', 'send', 'pet:arrived'], // (id) goto · carry 가 끝났다
+  ['taskButton', 'send', 'pet:task-button'], // 'hint' | 'help' 지금 할 일 칸의 버튼
+  ['note', 'send', 'pet:note'], // (이름) 카드 속 [[노트]] 를 눌렀다
   ['open', 'send', 'pet:open'], // 더블클릭
   ['context', 'send', 'pet:context'], // 우클릭
   ['onConfig', 'on', 'pet:config'],
   ['onBubble', 'on', 'pet:bubble'], // { id, text, kind, ask, choices, ms }
   ['onBubbleClear', 'on', 'pet:bubble-clear'],
   ['onCard', 'on', 'pet:card'], // { id, title, body, buttons }
+  ['onCardClear', 'on', 'pet:card-clear'],
+  ['onTask', 'on', 'pet:task'], // { text, have, need, hint, help } | null 지금 할 일
+  ['onNav', 'on', 'pet:nav'], // 'next' | 'prev' (단축키 명령)
   ['onAction', 'on', 'pet:action'], // 모션 키
   ['onGoto', 'on', 'pet:goto'], // { id, x, run }
   ['onPoint', 'on', 'pet:point'], // { on, x, y, label, dir }
@@ -5264,6 +6458,7 @@ class TutorHost {
     this.stage = null;
     this.pending = new Map(); // id → resolve
     this.seq = 0;
+    this.onTask = null; // 지금 할 일 칸의 버튼을 기다리는 쪽 (core/engine.js runWait)
   }
 
   get T() {
@@ -5276,8 +6471,14 @@ class TutorHost {
 
   detachPet() {
     this.pet = null;
-    for (const r of this.pending.values()) r(null);
+    this.release();
+  }
+
+  // 기다리던 대답을 전부 null 로 끝낸다 (수업이 멈췄다)
+  release() {
+    const all = [...this.pending.values()];
     this.pending.clear();
+    for (const r of all) r(null);
   }
 
   destroy() {
@@ -5347,6 +6548,12 @@ class TutorHost {
       case 'pet:arrived':
         this.resolve(a[0], true);
         break;
+      case 'pet:task-button':
+        if (this.onTask) this.onTask(a[0]);
+        break;
+      case 'pet:note':
+        this.plugin.openWikiNote(a[0]);
+        break;
       case 'pet:open':
         this.plugin.onOpen();
         break;
@@ -5401,6 +6608,23 @@ class TutorHost {
 
   clearBubbles() {
     this.send('pet:bubble-clear');
+  }
+
+  // 말풍선 · 카드를 전부 치운다. 기다리던 쪽은 null 을 받는다
+  clearScreen() {
+    this.send('pet:bubble-clear');
+    this.send('pet:card-clear');
+    this.release();
+  }
+
+  // 지금 할 일 칸. null 이면 치운다
+  task(t) {
+    if (!t) this.onTask = null;
+    this.send('pet:task', t);
+  }
+
+  nav(dir) {
+    this.send('pet:nav', dir);
   }
 
   locate(anchor, quiet = false) {
@@ -5552,33 +6776,30 @@ __defs["plugin/main"] = function (module, exports, require) {
 /*
  * LLM Wiki Tutor — Obsidian plugin
  *
- * 옵시디언 기초와 LLM Wiki 를 가르치는 픽셀 고양이. 작업 영역 바닥을 돌아다니며 말풍선으로 설명하고,
- * 파일 탐색기의 폴더를 가리키고, 파일을 물고 옮기는 연출을 한다.
+ * 옵시디언 기초와 LLM Wiki 를 가르치는 픽셀 고양이. 작업 영역 바닥에 앉아 말풍선으로 설명하고,
+ * 파일 탐색기의 폴더를 가리키고, 파일을 물고 옮기는 연출을 한다. 수업이 끝나면 "내 위키"에서 진짜 요리 · 물어보기 · 청소를 돕는다.
  *
  * 구조
  *  - src/kit   : 펫 판 (iframe 안에서 돈다). 고양이 렌더러는 Vault Pet 에서 가져왔다
- *  - src/core  : 레슨 데이터 · 엔진 (2단계부터)
- *  - src/plugin: 무대(stage) · iframe 다리(frame) · 호스트(host) · UI 자리 찾기(anchors) · 이 파일
- *
- * 1단계(이 판): 고양이가 걷고 · 말하고 · 선택지를 묻고 · 파일 탐색기 폴더 아래로 가서 가리키고 · 파일을 물고 옮긴다.
+ *  - src/core  : 레슨 데이터 · 엔진 · 실전 모드 · 습관 코치
+ *  - src/plugin: 무대(stage) · iframe 다리(frame) · 호스트(host) · UI 자리 찾기(anchors) · 진행 지도(mapview) · 이 파일
  */
 const obsidian = require('obsidian');
-const { Plugin, PluginSettingTab, Setting, Notice, TFile, TFolder } = obsidian;
+const { Plugin, PluginSettingTab, Setting, Notice } = obsidian;
 const { TutorHost } = require('./host');
 const { PetStage } = require('./stage');
 const { load: loadStore } = require('./store');
 const { confirmWrites } = require('./preview');
 const { askPaste } = require('./paste');
 const { MapView, VIEW_TYPE: MAP_VIEW } = require('./mapview');
-const { askRestart } = require('./restart');
+const { askRestart, askYes } = require('./restart');
 const { LectureNotes } = require('./notes');
 const { Habit, DAYS } = require('../core/habit');
 const { Checks } = require('../core/checks');
 const { Practice } = require('../core/practice');
 const { Engine } = require('../core/engine');
+const realmode = require('../core/realmode');
 const I18N = require('../kit/i18n');
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function obsidianLanguage() {
   try {
@@ -5612,6 +6833,7 @@ class TutorSettingTab extends PluginSettingTab {
             p.T.set(v);
             await p.save();
             p.host.pushConfig();
+            p.languageChanged();
             this.display();
           }),
       );
@@ -5634,10 +6856,7 @@ class TutorSettingTab extends PluginSettingTab {
       .setDesc(T.t('set.showPetDesc'))
       .addToggle((t) =>
         t.setValue(p.settings.showPet).onChange(async (v) => {
-          p.settings.showPet = v;
-          await p.save();
-          if (v) p.mountStage();
-          else p.unmountStage();
+          await p.setShowPet(v);
         }),
       );
     new Setting(containerEl)
@@ -5653,12 +6872,33 @@ class TutorSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName(T.t('set.practiceFolder'))
       .setDesc(T.t('set.practiceFolderDesc'))
-      .addText((t) =>
-        t
-          .setPlaceholder(p.practice.root())
-          .setValue(p.settings.practiceFolder || '')
+      .addText((t) => {
+        t.setPlaceholder(p.practice.root()).setValue(p.settings.practiceFolder || '');
+        // 한 글자마다가 아니라 다 적고 나왔을 때 바꾼다. 이미 만든 폴더도 같이 이름이 바뀐다
+        const done = async () => {
+          const name = t.getValue().trim().replace(/[\\/:*?"<>|#^[\]]/g, '').replace(/^\.+|\.+$/g, '') || null;
+          if (name === (p.settings.practiceFolder || null)) return void t.setValue(name || '');
+          try {
+            if (!(await p.practice.rename(name))) p.notice(T.t('set.folderTaken', { name: name || p.practice.root() }));
+          } catch (e) {
+            p.engine.failed('rename', e);
+          }
+          t.setValue(p.settings.practiceFolder || '');
+          await p.save();
+          p.wikiChanged();
+        };
+        t.inputEl.addEventListener('blur', done);
+        t.inputEl.addEventListener('keydown', (e) => e.key === 'Enter' && !e.isComposing && t.inputEl.blur());
+      });
+    new Setting(containerEl)
+      .setName(T.t('set.aiMode'))
+      .setDesc(T.t('set.aiModeDesc'))
+      .addDropdown((d) =>
+        d
+          .addOptions({ '': T.t('set.aiModeAsk'), folder: T.t('real.modeClaude'), paste: T.t('real.modeOther') })
+          .setValue(p.state.aiMode || '')
           .onChange(async (v) => {
-            p.settings.practiceFolder = v.trim().replace(/[\\/:*?"<>|]/g, '') || null;
+            p.state.aiMode = v || null;
             await p.save();
           }),
       );
@@ -5708,14 +6948,13 @@ class TutorPlugin extends Plugin {
     }
     this.T = new I18N.Strings(this.settings.language);
     this.host = new TutorHost(this);
-    this.checks = new Checks(this.app);
+    this.checks = new Checks(this);
     this.practice = new Practice(this);
     this.engine = new Engine(this);
     this.notes = new LectureNotes(this);
     this.habit = new Habit(this);
     this.stage = null;
     this.saveTimer = null;
-    this.running = false; // 1단계 데모가 도는 중
 
     this.registerView(MAP_VIEW, (leaf) => new MapView(leaf, this));
     this.addSettingTab(new TutorSettingTab(this.app, this));
@@ -5726,17 +6965,45 @@ class TutorPlugin extends Plugin {
     this.addCommand({ id: 'resume', name: T.t('cmd.resume'), callback: () => this.withStage(() => this.engine.resume()) });
     this.addCommand({ id: 'restart', name: T.t('cmd.restart'), callback: () => this.restartPrompt() });
     this.addCommand({ id: 'skip', name: T.t('cmd.skip'), callback: () => this.withStage(() => this.engine.skip()) });
-    this.addCommand({ id: 'stop', name: T.t('cmd.stop'), callback: () => this.engine.stop() });
+    this.addCommand({ id: 'stop', name: T.t('cmd.stop'), callback: () => this.engine.running && this.engine.pause() });
     this.addCommand({ id: 'undo', name: T.t('cmd.undo'), callback: () => this.undoCurrent() });
-    this.addCommand({ id: 'demo', name: T.t('cmd.demo'), callback: () => this.demo() });
+    this.addCommand({ id: 'next-bubble', name: T.t('cmd.next'), callback: () => this.host.nav('next') });
+    this.addCommand({ id: 'prev-bubble', name: T.t('cmd.prev'), callback: () => this.host.nav('prev') });
+    this.addCommand({ id: 'review', name: T.t('cmd.review'), callback: () => this.withStage(() => this.engine.reviewQuiz()) });
+    // 아래 넷은 위키를 만든 뒤에만 명령 목록에 나온다
+    const hub = (id, fn) =>
+      this.addCommand({
+        id,
+        name: T.t('cmd.' + id),
+        checkCallback: (checking) => {
+          if (!this.app.vault.getAbstractFileByPath(this.practice.resolve('practice:wiki'))) return false;
+          if (!checking) fn();
+          return true;
+        },
+      });
+    hub('cook', () => this.cook());
+    hub('ask', () => this.ask());
+    hub('clean', () => this.clean());
+    hub('today', () => this.habit.openToday());
 
     // 볼트 · 작업 영역 이벤트 → 조건 판정 (+ 습관 코치의 '오늘 raw 에 손댔나')
-    const feed = (f) => {
-      this.checks.feed();
-      if (f && (this.habit.graduated() || this.state.habit)) this.habit.onVaultChange(f);
-    };
+    const feed = () => this.checks.feed();
     const { vault, workspace } = this.app;
-    for (const ev of ['create', 'modify', 'delete', 'rename']) this.registerEvent(vault.on(ev, feed));
+    // 옵시디언이 켜지며 있던 파일마다 create 를 부른다. 그건 사용자가 한 일이 아니니 다 켜진 뒤부터 듣는다
+    workspace.onLayoutReady(() => {
+      for (const ev of ['create', 'modify', 'delete', 'rename']) {
+        this.registerEvent(
+          vault.on(ev, (f) => {
+            feed();
+            if (!f || !this.practice.inside(f.path)) return;
+            this.wikiChanged();
+            if (ev !== 'delete') this.habit.onRawChange(f).catch((e) => console.error('[LLM Wiki Tutor] habit', e));
+          }),
+        );
+      }
+    });
+    // 쓰는 중에는 힌트를 띄우지 않는다 (옵시디언은 글쇠를 멈춘 뒤에야 저장해서, 볼트 이벤트만으로는 모른다)
+    this.registerDomEvent(document, 'keydown', () => this.checks.touch(), { capture: true, passive: true });
     // 습관 코치: 1분마다 본다 (졸업 전엔 바로 돌아온다)
     this.registerInterval(window.setInterval(() => this.habit.tick().catch((e) => console.error('[LLM Wiki Tutor] habit', e)), 60_000));
     for (const ev of ['file-open', 'layout-change', 'active-leaf-change']) this.registerEvent(workspace.on(ev, feed));
@@ -5746,22 +7013,24 @@ class TutorPlugin extends Plugin {
       id: 'toggle-pet',
       name: this.T.t('cmd.togglePet'),
       callback: async () => {
-        this.settings.showPet = !this.settings.showPet;
-        await this.save();
-        if (this.settings.showPet) this.mountStage();
-        else this.unmountStage();
+        await this.setShowPet(!this.settings.showPet);
       },
     });
 
     this.app.workspace.onLayoutReady(() => {
+      // 이름을 굳히지 않던 옛 판에서 올라왔고 연습 폴더가 이미 있으면 지금 이름 · 언어로 굳힌다
+      if (this.app.vault.getAbstractFileByPath(this.practice.root())) this.practice.pin();
       if (this.settings.showPet) this.mountStage();
     });
     this.registerEvent(this.app.workspace.on('css-change', () => this.applyTheme()));
   }
 
   onunload() {
-    clearTimeout(this.saveTimer);
     if (this.engine) this.engine.stop();
+    // 미뤄 둔 저장을 마저 한다 (방금 넘긴 단계를 잃지 않게)
+    if (this.saveTimer) this.save();
+    clearTimeout(this.hideTimer);
+    clearTimeout(this.wikiTimer);
     this.yieldVaultPet(false);
     this.unmountStage();
     if (this.host) this.host.destroy();
@@ -5779,14 +7048,38 @@ class TutorPlugin extends Plugin {
     workspace.revealLeaf(leaf);
   }
 
+  eachMap(fn) {
+    for (const leaf of this.app.workspace.getLeavesOfType(MAP_VIEW)) if (leaf.view instanceof MapView) fn(leaf.view);
+  }
+
   // 엔진이 한 단계 넘길 때마다. 열린 진행 지도를 다시 그린다
   progressChanged() {
-    for (const leaf of this.app.workspace.getLeavesOfType(MAP_VIEW)) if (leaf.view && leaf.view.render) leaf.view.render();
+    this.eachMap((v) => v.render());
+  }
+
+  // 지금 할 일이 바뀌었다 (세 줄 중 몇 줄 썼는지까지)
+  taskChanged() {
+    this.eachMap((v) => v.renderTask());
+  }
+
+  // 연습 폴더 안이 바뀌었다. 여러 노트가 한꺼번에 바뀌곤 해서 잠깐 모았다가 "내 위키" 숫자를 다시 센다
+  wikiChanged() {
+    clearTimeout(this.wikiTimer);
+    this.wikiTimer = setTimeout(() => this.eachMap((v) => v.renderHub()), 600);
   }
 
   // 필기 노트가 바뀌었다 (plugin/notes.js). 열린 진행 지도의 필기 칸만 고친다
   notesChanged(ev) {
-    for (const leaf of this.app.workspace.getLeavesOfType(MAP_VIEW)) if (leaf.view && leaf.view.onNotes) leaf.view.onNotes(ev);
+    this.eachMap((v) => v.onNotes(ev));
+  }
+
+  // 고양이 말은 바로 바뀌지만 이미 만든 노트의 이름 · 내용은 그대로다. 그걸 알려 준다
+  languageChanged() {
+    if (this.state.contentLang && this.state.contentLang !== this.settings.language) this.notice(this.T.t('set.languageKept', { root: this.practice.root() }), 8000);
+    this.eachMap((v) => {
+      v.render();
+      v.renderNotes();
+    });
   }
 
   // "수업 처음부터": 수업만 / 노트까지 / 취소
@@ -5796,7 +7089,9 @@ class TutorPlugin extends Plugin {
     this.engine.stop();
     if (r === 'wipe') {
       const n = await this.practice.wipe();
-      new Notice(this.T.t('restart.wiped', { n }));
+      Object.assign(this.state, { graduated: false, habit: null });
+      this.engine.progress.finished = [];
+      this.notice(this.T.t('restart.wiped', { n }));
     }
     this.withStage(() => this.engine.restart());
   }
@@ -5807,14 +7102,59 @@ class TutorPlugin extends Plugin {
     this.host.pushConfig();
   }
 
+  // 지금 레슨(아직 시작 전이면 바로 앞 레슨)이 만든 것을 지우고 그 레슨을 처음으로 돌린다
   async undoCurrent() {
     const T = this.T;
-    const id = this.engine.progress.lessonId;
-    this.engine.stop();
-    const n = id ? await this.practice.undo(id) : 0;
+    const E = this.engine;
+    const p = E.progress;
+    const snaps = this.state.snapshots || {};
+    const used = (id) => !!snaps[id] && ['created', 'appended', 'replaced'].some((k) => (snaps[id][k] || []).length);
+    const ids = E.lessons().map((l) => l.id);
+    const at = ids.indexOf(p.lessonId);
+    const id = used(p.lessonId) ? p.lessonId : ids.slice(0, Math.max(0, at)).reverse().find(used);
+    if (!id) return this.notice(T.t('engine.nothingToUndo'));
+    // 뒤 레슨이 이 레슨의 노트 위에 더 썼으면 순서대로 되돌려야 한다
+    const later = ids.slice(ids.indexOf(id) + 1).reverse().find(used);
+    if (later) return this.notice(T.t('engine.undoLater', { id: later }), 7000);
+    const title = `${id} ${E.text(E.lesson(id).title)}`;
+    if (!(await askYes(this.app, T, T.t('engine.undoAsk', { title }), T.t('engine.undoAskBody'), T.t('engine.undoYes')))) return;
+    E.stop();
+    const n = await this.practice.undo(id);
+    Object.assign(p, { lessonId: id, stepIndex: 0, vars: {}, back: null, finished: p.finished.filter((x) => x !== id) });
+    delete p.quiz[id];
     await this.save();
     this.progressChanged();
-    new Notice(n ? T.t('engine.undone', { n }) : T.t('engine.nothingToUndo'));
+    this.notice(T.t('engine.undone', { n }));
+  }
+
+  // "내 위키"의 마지막 요리 · 저장 · 청소를 되돌린다
+  async undoHub() {
+    const T = this.T;
+    if (!(await askYes(this.app, T, T.t('hub.undoAsk'), T.t('hub.undoAskBody'), T.t('engine.undoYes')))) return;
+    this.engine.stop();
+    const n = await this.practice.undo('hub');
+    await this.save();
+    this.wikiChanged();
+    this.notice(T.t('engine.undone', { n }));
+  }
+
+  cook() {
+    return this.withStage(() => realmode.cook(this.engine));
+  }
+  ask() {
+    return this.withStage(() => realmode.ask(this.engine));
+  }
+  clean() {
+    return this.withStage(() => realmode.clean(this.engine));
+  }
+
+  // 카드 속 [[노트]] 를 눌렀다
+  async openWikiNote(name) {
+    const all = this.app.vault.getMarkdownFiles().filter((f) => f.basename === name && this.practice.inside(f.path));
+    const wiki = this.practice.resolve('practice:wiki') + '/';
+    const f = all.find((x) => x.path.startsWith(wiki)) || all[0];
+    if (f) await this.engine.openNote(f.path);
+    else this.notice(this.T.t('map.noNote', { name }));
   }
 
   // Vault Pet 이 같이 켜져 있으면 수업 중엔 그쪽 고양이가 비킨다 (hideFor 는 Vault Pet 2.0.0 의 공개 메서드)
@@ -5843,13 +7183,24 @@ class TutorPlugin extends Plugin {
     }
   }
 
-  // 고양이가 없으면 띄우고 나서 한다
+  // 고양이가 없거나 숨어 있으면 띄우고 나서 한다
   withStage(fn) {
     if (!this.stage) {
       this.settings.showPet = true;
       this.mountStage();
     }
+    clearTimeout(this.hideTimer);
+    this.stage.setHidden(false);
     return fn();
+  }
+
+  // 고양이를 끄면 수업도 그 자리에서 멈춘다 (안 보이는 말풍선을 기다리며 돌고 있지 않게)
+  async setShowPet(v) {
+    if (!v && this.engine.running) await this.engine.pause();
+    this.settings.showPet = v;
+    await this.save();
+    if (v) this.mountStage();
+    else this.unmountStage();
   }
 
   confirmWrites(items) {
@@ -5899,69 +7250,24 @@ class TutorPlugin extends Plugin {
 
   hideFor(ms) {
     if (!this.stage) return;
+    if (this.engine.running) this.engine.pause();
     this.stage.setHidden(true);
     clearTimeout(this.hideTimer);
     this.hideTimer = setTimeout(() => this.stage && this.stage.setHidden(false), ms);
   }
 
   onPoke() {
-    if (this.running || this.engine.running) return;
+    if (this.engine.running) return;
     const n = Math.floor(Math.random() * 3);
-    this.host.say(this.T.t(`poke.${n}`), { ms: 2500 });
+    this.host.say(this.T.t(`poke.${n}`), { ms: 2500, kind: 'status' });
   }
 
-  // 리본 · 더블클릭: 진행 지도를 열고, 수업을 시작하거나 이어 한다
+  // 리본 · 더블클릭: 진행 지도를 열고, 수업을 시작하거나 이어 한다. 다 마쳤으면 지도(내 위키)만 연다
   onOpen() {
     this.openMap();
-    if (this.engine.running) return;
+    if (this.engine.running) return void this.withStage(() => {});
+    if (this.engine.allDone() && !this.engine.reviewing()) return void this.withStage(() => {});
     this.withStage(() => this.engine.resume());
-  }
-
-  /* ── 1단계 데모: 고양이가 걷고 · 말하고 · 묻고 · 폴더를 가리키고 · 파일을 옮긴다 ── */
-
-  demoTargets() {
-    const all = this.app.vault.getAllLoadedFiles();
-    const folder = all.find((f) => f instanceof TFolder && f.name === 'raw') || all.find((f) => f instanceof TFolder && f.path !== '/');
-    const file = all.find((f) => f instanceof TFile && f.extension === 'md' && !(folder && f.path.startsWith(folder.path + '/')));
-    return { folder: folder ? 'folder:' + folder.path : null, file: file ? 'file:' + file.path : null };
-  }
-
-  async demo() {
-    if (this.running) return;
-    if (!this.stage) this.mountStage();
-    this.running = true;
-    const h = this.host;
-    const t = (k) => this.T.t(k);
-    try {
-      h.clearBubbles();
-      h.unpoint();
-      h.mood('idle');
-      await h.say(t('demo.hello'));
-      const i = await h.ask(t('demo.ask'), [t('demo.yes'), t('demo.no')]);
-      await h.say(i === 0 ? t('demo.first') : t('demo.notFirst'), { ms: 2600 });
-
-      const { folder, file } = this.demoTargets();
-      await h.say(t('demo.goFolder'), { ms: 2200 });
-      const ok = folder && (await h.point(folder, t('demo.point')));
-      if (!ok) await h.say(t('demo.noExplorer'));
-      else await sleep(2600);
-      h.unpoint();
-
-      if (ok && file) {
-        await h.say(t('demo.carry'), { ms: 2200 });
-        await h.carry(file, folder);
-      }
-      h.mood('busy');
-      await h.say(t('demo.busy'), { ms: 2600 });
-      h.mood('idle');
-      h.fx({ type: 'confetti' });
-      await h.say(t('demo.done'), { kind: 'cheer', ms: 3500 });
-    } catch (e) {
-      console.error('[LLM Wiki Tutor] demo', e);
-      new Notice('LLM Wiki Tutor: demo failed (see console)');
-    } finally {
-      this.running = false;
-    }
   }
 }
 
@@ -5970,9 +7276,13 @@ module.exports = TutorPlugin;
 };
 
 __defs["plugin/mapview"] = function (module, exports, require) {
-// 진행 지도. 오른쪽 사이드바. 위에 도넛(한 칸 = 레슨 하나), 아래 두 코스 목록과 처음부터, 맨 아래 필기 노트.
-// 위쪽(mainEl)은 단계가 넘어갈 때마다 다시 그린다. 필기 노트 칸(notesEl)은 따로 두고 한 줄씩 덧붙인다 (쓰는 중인 글이 끊기지 않게).
-const { ItemView } = require('obsidian');
+// 진행 지도. 오른쪽 사이드바. 위에서부터
+//  도넛(한 칸 = 레슨 하나)과 지금 레슨 · 지금 할 일 · 복습 퀴즈 · 내 위키 · 두 코스 목록 · 필기 노트.
+// 지금 할 일(taskEl)과 내 위키(hubEl)는 자주 바뀌어서 따로 그린다. 위쪽(mainEl)은 단계가 넘어갈 때마다 다시 그린다. 필기 노트 칸(notesEl)은 따로 두고 한 줄씩 덧붙인다 (쓰는 중인 글이 끊기지 않게).
+const { ItemView, setIcon } = require('obsidian');
+
+const { wikiStats } = require('../core/raws');
+const realmode = require('../core/realmode');
 
 const VIEW_TYPE = 'llm-wiki-tutor-map';
 const WRITE_MS = 24; // 한 글자 쓰는 시간. 말풍선 타자 속도(kit/pet.js)와 같다
@@ -6022,6 +7332,18 @@ function fillNote(li, text) {
   } else fillInline(li.createSpan(), body);
 }
 
+// 눌러서 쓰는 줄을 글쇠로도 쓸 수 있게
+function pressable(el, fn) {
+  el.setAttr('role', 'button');
+  el.setAttr('tabindex', '0');
+  el.addEventListener('click', fn);
+  el.addEventListener('keydown', (e) => {
+    if (e.target !== el || (e.key !== 'Enter' && e.key !== ' ')) return;
+    e.preventDefault();
+    fn(e);
+  });
+}
+
 class MapView extends ItemView {
   constructor(leaf, plugin) {
     super(leaf);
@@ -6042,11 +7364,16 @@ class MapView extends ItemView {
 
   async onOpen() {
     this.contentEl.addClass('lwt-map');
+    this.headEl = this.contentEl.createDiv();
+    this.taskEl = this.contentEl.createDiv({ cls: 'lwt-map-task' });
+    this.hubEl = this.contentEl.createDiv({ cls: 'lwt-hub' });
     this.mainEl = this.contentEl.createDiv();
+    this.viewLesson = null; // 필기 칸에서 고른 지난 레슨 (null 이면 지금 레슨)
     this.notesEl = this.contentEl.createDiv({ cls: 'lwt-notes' });
     this.writing = []; // 써야 할 줄 { li, text }
     this.writeTimer = null;
     this.render();
+    this.renderHub();
   }
 
   async onClose() {
@@ -6103,7 +7430,7 @@ class MapView extends ItemView {
   }
 
   render() {
-    const { mainEl: el, plugin } = this;
+    const { mainEl: el, headEl, plugin } = this;
     if (!el) return;
     const T = plugin.T;
     const E = plugin.engine;
@@ -6111,20 +7438,47 @@ class MapView extends ItemView {
     const lessons = E.lessons();
     const finished = new Set(p.finished || []);
     const cur = p.lessonId;
+    // 다시 그려도 글쇠로 옮겨 온 자리를 잃지 않게
+    const focused = el.ownerDocument.activeElement;
+    const focusKey = focused && el.contains(focused) ? focused.getAttribute('data-key') : null;
     el.empty();
+    headEl.empty();
 
     // 머리: 도넛 + 지금 레슨 + 버튼
-    const head = el.createDiv({ cls: 'lwt-map-head' });
+    const head = headEl.createDiv({ cls: 'lwt-map-head' });
     this.donut(head.createDiv({ cls: 'lwt-map-donut' }), lessons, finished, cur);
     const now = head.createDiv({ cls: 'lwt-map-now' });
     const curL = E.lesson(cur);
-    const allDone = lessons.every((l) => finished.has(l.id));
-    now.createDiv({ cls: 'lwt-map-eyebrow', text: allDone ? T.t('map.allDone') : curL ? T.t('map.nowLabel') : T.t('map.notStarted') });
-    now.createDiv({ cls: 'lwt-map-now-title', text: allDone ? T.t('map.allDoneSub') : curL ? E.text(curL.title) : T.t('map.notStartedSub') });
-    if (curL && !allDone) now.createDiv({ cls: 'lwt-map-now-sub', text: T.t('map.stepOf', { n: Math.min(p.stepIndex + 1, curL.steps.length), total: curL.steps.length, min: curL.minutes }) });
-    const btn = now.createEl('button', { cls: 'mod-cta lwt-map-go', text: E.running ? T.t('map.running') : allDone ? T.t('map.replay') : cur ? T.t('cmd.resume') : T.t('map.start') });
-    btn.disabled = E.running;
-    btn.addEventListener('click', () => (allDone ? plugin.restartPrompt() : plugin.withStage(() => E.resume())));
+    const again = E.reviewing();
+    const allDone = E.allDone() && !again;
+    const busy = E.running && E.job;
+    const eyebrow = busy ? T.t('map.job') : allDone ? T.t('map.allDone') : again ? T.t('map.againLabel') : curL ? T.t('map.nowLabel') : T.t('map.notStarted');
+    now.createDiv({ cls: 'lwt-map-eyebrow', text: eyebrow });
+    now.createDiv({ cls: 'lwt-map-now-title', text: busy ? T.t('job.' + E.job) : allDone ? T.t('map.allDoneSub') : curL ? E.text(curL.title) : T.t('map.notStartedSub') });
+    if (curL && !allDone && !busy) {
+      // 안쪽 단계 수는 연출까지 세서 사용자에겐 뜻이 없다. 얼마나 왔는지는 막대로, 남은 건 시간으로
+      const r = Math.min(1, p.stepIndex / curL.steps.length);
+      const bar = now.createDiv({ cls: 'lwt-map-bar', attr: { role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(Math.round(r * 100)), 'aria-label': E.text(curL.title) } });
+      bar.createDiv({ cls: 'lwt-map-bar-fill' }).style.width = `${Math.round(r * 100)}%`;
+      now.createDiv({ cls: 'lwt-map-now-sub', text: T.t(p.stepIndex ? 'map.minLeft' : 'map.min', { min: Math.max(1, Math.ceil(curL.minutes * (1 - r))) }) });
+    }
+    if (p.back) now.createDiv({ cls: 'lwt-map-now-sub', text: T.t('map.bookmark', { title: E.text(E.lesson(p.back.lessonId).title) }) });
+    const btns = now.createDiv({ cls: 'lwt-map-btns' });
+    if (E.running) btns.createEl('button', { cls: 'lwt-map-go', text: T.t(busy ? 'map.stopJob' : 'map.pause') }).addEventListener('click', () => E.pause());
+    else if (!allDone) btns.createEl('button', { cls: 'mod-cta lwt-map-go', text: curL && (p.stepIndex || finished.size) ? T.t('cmd.resume') : T.t('map.start') }).addEventListener('click', () => plugin.withStage(() => E.resume()));
+    if (p.back && !E.running) btns.createEl('button', { text: T.t('map.toBookmark') }).addEventListener('click', () => plugin.withStage(() => E.open(p.back.lessonId)));
+
+    // 복습 퀴즈: 배운 지 며칠 지난 문제가 있을 때만
+    const due = E.dueQuizzes().length;
+    if (due && !E.running) {
+      const q = headEl.createDiv({ cls: 'lwt-map-review' });
+      const txt = q.createDiv();
+      txt.createDiv({ cls: 'lwt-map-review-title', text: T.t('quiz.title') });
+      txt.createDiv({ cls: 'lwt-map-now-sub', text: T.t('quiz.due', { n: Math.min(5, due) }) });
+      q.createEl('button', { cls: allDone ? 'mod-cta' : '', text: T.t('quiz.go') }).addEventListener('click', () => plugin.withStage(() => E.reviewQuiz()));
+    }
+    this.renderTask();
+    if (this.hubBusy !== E.running || this.hubGrad !== plugin.habit.graduated()) this.renderHub();
 
     // 목록
     const courses = [
@@ -6138,12 +7492,12 @@ class MapView extends ItemView {
       const folded = fold[c.id] ?? done === c.list.length;
       const sec = el.createDiv({ cls: 'lwt-map-course' + (folded ? ' is-folded' : '') });
       const h = sec.createDiv({ cls: 'lwt-map-course-head' });
-      h.setAttr('role', 'button');
+      h.setAttr('data-key', 'course-' + c.id);
       h.setAttr('aria-expanded', String(!folded));
       h.createSpan({ cls: 'lwt-map-fold', text: '▾' });
       h.createSpan({ cls: 'lwt-map-course-name', text: c.name });
       h.createSpan({ cls: 'lwt-map-count', text: `${done}/${c.list.length}` });
-      h.addEventListener('click', () => {
+      pressable(h, () => {
         fold[c.id] = !folded;
         plugin.saveSoon();
         this.render();
@@ -6165,8 +7519,19 @@ class MapView extends ItemView {
         row.createSpan({ cls: 'lwt-map-id', text: l.id });
         row.createSpan({ cls: 'lwt-map-name', text: E.text(l.title) });
         row.createSpan({ cls: 'lwt-map-min', text: locked ? '🔒' : `${l.minutes}′` });
-        if (locked) row.setAttr('aria-label', E.lockedText(l.id));
-        row.addEventListener('click', () => (locked ? plugin.notice(E.lockedText(l.id)) : plugin.withStage(() => E.start(l.id))));
+        row.setAttr('data-key', l.id);
+        row.setAttr('aria-label', locked ? E.lockedText(l.id) : T.t('map.row.' + state, { title: E.text(l.title) }));
+        if (locked) row.setAttr('aria-disabled', 'true');
+        pressable(row, () => (locked ? plugin.notice(E.lockedText(l.id)) : plugin.withStage(() => E.open(l.id))));
+        // 하던 레슨은 누르면 이어진다. 처음부터 듣고 싶으면 이 버튼
+        if (l.id === cur && p.stepIndex > 0 && state === 'cur') {
+          const re = row.createEl('button', { cls: 'lwt-map-again clickable-icon', attr: { 'aria-label': T.t('map.fromStart') } });
+          setIcon(re, 'rotate-ccw');
+          re.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            plugin.withStage(() => E.start(l.id));
+          });
+        }
       }
     }
 
@@ -6174,8 +7539,100 @@ class MapView extends ItemView {
     const reset = foot.createEl('button', { cls: 'lwt-map-reset', text: T.t('cmd.restart') });
     reset.addEventListener('click', () => plugin.restartPrompt());
 
+    if (focusKey) {
+      const back = el.querySelector(`[data-key="${focusKey}"]`);
+      if (back) back.focus({ preventScroll: true });
+    }
+
     // 레슨이 바뀌었으면 필기 칸도 그 레슨으로
-    if (this.notesLesson !== cur) this.renderNotes();
+    if (this.curLesson !== cur) {
+      this.curLesson = cur;
+      this.viewLesson = null;
+      this.renderNotes();
+    }
+  }
+
+  // 지금 할 일 (고양이 머리 위 칸과 같은 것)
+  renderTask() {
+    const { taskEl: el, plugin } = this;
+    if (!el) return;
+    const T = plugin.T;
+    const t = plugin.engine.task;
+    el.empty();
+    el.toggleClass('is-hidden', !t);
+    if (!t) return;
+    el.createDiv({ cls: 'lwt-map-task-label', text: T.t('task.title') });
+    const line = el.createDiv({ cls: 'lwt-map-task-text', text: t.text });
+    if (t.need > 1) line.createSpan({ cls: 'lwt-map-task-count', text: `${t.have || 0}/${t.need}` });
+    const btns = el.createDiv({ cls: 'lwt-map-btns' });
+    const add = (label, key) => btns.createEl('button', { text: label }).addEventListener('click', () => plugin.host.onTask && plugin.host.onTask(key));
+    if (t.hint) add(T.t('task.hint'), 'hint');
+    if (t.help) add(t.help, 'help');
+  }
+
+  // 내 위키: 연습 폴더의 위키가 지금 어떤지. 수료하면 요리 · 물어보기 · 청소를 여기서 바로 한다
+  async renderHub() {
+    const { hubEl: el, plugin } = this;
+    if (!el) return;
+    const E = plugin.engine;
+    const T = plugin.T;
+    const turn = (this.hubTurn = (this.hubTurn || 0) + 1);
+    this.hubBusy = E.running;
+    this.hubGrad = plugin.habit.graduated();
+    const s = await wikiStats(plugin).catch((e) => void console.error('[LLM Wiki Tutor] stats', e));
+    if (turn !== this.hubTurn) return; // 세는 사이에 또 바뀌었다
+    el.empty();
+    el.toggleClass('is-hidden', !s);
+    if (!s) return;
+    el.createDiv({ cls: 'lwt-map-course-name', text: T.t('hub.title') });
+    const nums = el.createDiv({ cls: 'lwt-hub-nums' });
+    for (const [k, v] of [['raws', s.raws], ['notes', s.notes], ['links', s.links]]) {
+      const c = nums.createDiv({ cls: 'lwt-hub-num' });
+      c.createDiv({ cls: 'lwt-hub-n', text: String(v) });
+      c.createDiv({ cls: 'lwt-hub-k', text: T.t('hub.' + k) });
+    }
+    const tips = el.createDiv({ cls: 'lwt-hub-tips' });
+    const tip = (text, fn) => {
+      const d = tips.createDiv({ cls: 'lwt-hub-tip', text });
+      if (fn) {
+        d.addClass('is-link');
+        pressable(d, fn);
+      }
+    };
+    if (s.fresh) tip(T.t('hub.fresh', { n: s.fresh }));
+    const name = (path) => path.split('/').pop().replace(/\.md$/, '');
+    if (s.orphans.length) tip(T.t('hub.orphans', { n: s.orphans.length, name: name(s.orphans[0]) }), () => E.openNote(s.orphans[0]));
+    if (s.missing.length) tip(T.t('hub.missing', { n: s.missing.length, name: s.missing[0] }));
+    if (!this.hubGrad) {
+      if (s.notes) tip(T.t('hub.later'));
+      return;
+    }
+    if (!s.fresh && !s.orphans.length && !s.missing.length) tip(T.t('hub.tidy'));
+    if (!plugin.habit.wroteToday()) tip(T.t('hub.noLines'));
+    const btns = el.createDiv({ cls: 'lwt-hub-btns' });
+    const add = (key, icon, fn, cta) => {
+      const b = btns.createEl('button', { cls: cta ? 'mod-cta' : '' });
+      setIcon(b.createSpan({ cls: 'lwt-hub-icon' }), icon);
+      b.createSpan({ text: T.t('hub.' + key) });
+      b.disabled = E.running;
+      b.addEventListener('click', fn);
+      return b;
+    };
+    add('today', 'pencil', () => plugin.habit.openToday(), !s.fresh && !plugin.habit.wroteToday());
+    const cook = add('cook', 'chef-hat', () => plugin.cook(), s.fresh > 0);
+    if (!s.fresh) {
+      cook.disabled = true;
+      cook.setAttr('aria-label', T.t('real.noFresh'));
+    }
+    add('ask', 'message-circle-question', () => plugin.ask());
+    add('clean', 'search-check', () => plugin.clean());
+    const mode = realmode.modeOf(E);
+    const foot = el.createDiv({ cls: 'lwt-hub-foot' });
+    foot.createSpan({ text: mode ? T.t('hub.mode', { mode: T.t(mode === 'folder' ? 'real.modeClaude' : 'real.modeOther') }) : T.t('hub.noMode') });
+    const snap = (plugin.state.snapshots || {}).hub;
+    if (snap && !E.running && (snap.created.length || (snap.replaced || []).length)) {
+      foot.createEl('button', { cls: 'lwt-map-reset', text: T.t('hub.undo') }).addEventListener('click', () => plugin.undoHub());
+    }
   }
 
   /* ── 필기 노트 ── */
@@ -6195,23 +7652,40 @@ class MapView extends ItemView {
     const N = plugin.notes;
     this.stopWriting();
     el.empty();
-    const id = E.progress.lessonId;
+    const cur = E.progress.lessonId;
+    const id = this.viewLesson || cur;
     this.notesLesson = id;
+    const old = id !== cur; // 지난 레슨은 필기 전부를 보여 준다
     const L = E.lesson(id);
     const all = N.all(id);
-    const lines = N.lines();
+    const lines = old ? all : N.lines();
 
     const head = el.createDiv({ cls: 'lwt-notes-head' });
     head.createSpan({ cls: 'lwt-notes-title', text: T.t('notes.title') });
-    if (all.length) {
-      const btn = head.createEl('button', { cls: 'lwt-notes-all', text: T.t('notes.showAll') });
+    const btns = head.createDiv({ cls: 'lwt-map-btns' });
+    this.allBtn = null;
+    if (all.length && !old) {
+      const btn = btns.createEl('button', { cls: 'lwt-notes-all', text: T.t('notes.showAll') });
       btn.disabled = all.every((t) => lines.includes(t));
       btn.addEventListener('click', () => N.showAll());
       this.allBtn = btn;
-    } else this.allBtn = null;
+    }
+    if (all.length) btns.createEl('button', { cls: 'lwt-notes-all', text: T.t('notes.save') }).addEventListener('click', () => N.saveToVault(id));
+    // 지난 레슨의 필기 골라 보기
+    const list = E.lessons().filter((l) => (l.id === cur || E.progress.finished.includes(l.id)) && N.all(l.id).length);
+    if (list.length > 1 || (list.length && list[0].id !== id)) {
+      const sel = el.createEl('select', { cls: 'dropdown lwt-notes-pick', attr: { 'aria-label': T.t('notes.pick') } });
+      if (!list.some((l) => l.id === id) && L) list.unshift(L);
+      for (const l of list) sel.createEl('option', { text: `${l.id} · ${E.text(l.title)}`, value: l.id });
+      sel.value = id;
+      sel.addEventListener('change', () => {
+        this.viewLesson = sel.value === cur ? null : sel.value;
+        this.renderNotes();
+      });
+    }
 
     const page = el.createDiv({ cls: 'lwt-notes-page' });
-    if (L) page.createDiv({ cls: 'lwt-notes-lesson', text: `${L.id} · ${E.text(L.title)}` });
+    if (L && list.length < 2) page.createDiv({ cls: 'lwt-notes-lesson', text: `${L.id} · ${E.text(L.title)}` });
     this.emptyEl = page.createDiv({ cls: 'lwt-notes-empty', text: all.length ? T.t('notes.empty') : T.t('notes.none') });
     this.emptyEl.toggleClass('is-hidden', lines.length > 0);
     this.listEl = page.createEl('ul', { cls: 'lwt-notes-list' });
@@ -6221,6 +7695,7 @@ class MapView extends ItemView {
   // plugin/notes.js 가 알려 준다: reset · all 은 다시 그리고, add 는 한 줄을 말풍선 속도로 써 넣는다
   onNotes(ev) {
     if (!this.notesEl) return;
+    this.viewLesson = null;
     if (ev.type !== 'add' || this.notesLesson !== this.plugin.engine.progress.lessonId || !this.listEl) return this.renderNotes();
     this.emptyEl.addClass('is-hidden');
     const li = this.listEl.createEl('li', { cls: 'lwt-note is-writing' });
@@ -6261,6 +7736,9 @@ __defs["plugin/notes"] = function (module, exports, require) {
 // - "한번에 보기"는 그 레슨의 필기를 전부 한꺼번에 적는다.
 // 적힌 줄은 data.json 의 state.notes = { lessonId, lines: [글] } 에 둔다.
 'use strict';
+
+// 필기를 노트로 남기는 폴더 (연습 폴더 안)
+const FOLDER = { ko: '수업 필기', en: 'Lesson notes', zh: '课堂笔记' };
 
 class LectureNotes {
   constructor(plugin) {
@@ -6338,6 +7816,27 @@ class LectureNotes {
     this.emit({ type: 'all' });
   }
 
+  // 그 레슨의 필기를 연습 폴더에 노트로 남긴다. 이미 있으면(고쳐 썼을 수 있으니) 덮지 않고 열기만 한다
+  async saveToVault(lessonId = this.lessonId) {
+    const { plugin } = this;
+    const E = plugin.engine;
+    const T = plugin.T;
+    const L = E.lesson(lessonId);
+    const all = this.all(lessonId);
+    if (!L || !all.length) return;
+    const safe = (s) => s.replace(/[\\/:*?"<>|#^[\]]/g, ' ').replace(/\s+/g, ' ').trim();
+    const name = safe(`${L.id} ${E.content(L.title)}`);
+    const path = `practice:${FOLDER[E.lang] || FOLDER.ko}/${name}.md`;
+    const body = all.map((t) => (t.startsWith('## ') ? `\n${t}\n` : /^\d+[.)] /.test(t) ? t : `- ${t}`)).join('\n');
+    const old = plugin.app.vault.getAbstractFileByPath(E.path(path));
+    if (!old) {
+      await plugin.practice.apply({ op: 'note', path, content: `# ${L.id} · ${E.text(L.title)}\n${body}\n` }, 'notes', (x) => x);
+      if (plugin.state.snapshots) delete plugin.state.snapshots.notes;
+    }
+    await E.openNote(E.path(path));
+    plugin.notice(T.t(old ? 'notes.already' : 'notes.saved', { name }));
+  }
+
   emit(ev) {
     this.plugin.notesChanged(ev);
   }
@@ -6348,7 +7847,8 @@ module.exports = { LectureNotes };
 };
 
 __defs["plugin/paste"] = function (module, exports, require) {
-// 복붙 길의 붙여넣기 창. AI 의 답을 여기에 붙여넣으면 엔진이 쪽으로 쪼갠다. 클립보드를 몰래 읽지 않는다
+// 글을 붙여넣거나 적는 창. AI 의 답을 여기에 붙여넣으면 엔진이 노트로 쪼갠다. 클립보드를 몰래 읽지 않는다.
+// opts: { title, help, placeholder, apply, rows, value }. value 가 있으면 그 글을 골라 둔 채로 보여 준다 (복사가 안 될 때 직접 복사하게)
 const { Modal } = require('obsidian');
 
 class PasteModal extends Modal {
@@ -6361,17 +7861,30 @@ class PasteModal extends Modal {
   }
 
   onOpen() {
-    const { contentEl, T } = this;
+    const { contentEl, T, opts } = this;
     contentEl.addClass('lwt-paste');
-    contentEl.createEl('h3', { text: this.opts.title || T.t('paste.title') });
-    contentEl.createEl('p', { cls: 'lwt-paste-help', text: this.opts.help || T.t('paste.help') });
-    const ta = contentEl.createEl('textarea', { cls: 'lwt-paste-area', attr: { rows: '14', placeholder: T.t('paste.placeholder') } });
+    contentEl.createEl('h3', { text: opts.title || T.t('paste.title') });
+    contentEl.createEl('p', { cls: 'lwt-paste-help', text: opts.help || T.t('paste.help') });
+    const ta = contentEl.createEl('textarea', { cls: 'lwt-paste-area', attr: { rows: String(opts.rows || 14), placeholder: opts.placeholder || T.t('paste.placeholder'), 'aria-label': opts.title || T.t('paste.title') } });
     const btns = contentEl.createDiv({ cls: 'lwt-preview-buttons' });
-    const ok = btns.createEl('button', { cls: 'mod-cta', text: T.t('paste.apply') });
-    const no = btns.createEl('button', { text: T.t('paste.later') });
-    ok.addEventListener('click', () => this.answer(ta.value));
-    no.addEventListener('click', () => this.answer(null));
-    setTimeout(() => ta.focus(), 0);
+    const ok = btns.createEl('button', { cls: 'mod-cta', text: opts.apply || T.t('paste.apply') });
+    if (opts.value != null) ta.value = opts.value;
+    else btns.createEl('button', { text: T.t('paste.later') }).addEventListener('click', () => this.answer(null));
+    const sync = () => (ok.disabled = !ta.value.trim());
+    sync();
+    ta.addEventListener('input', sync);
+    const go = () => ta.value.trim() && this.answer(ta.value);
+    ok.addEventListener('click', go);
+    // 한 줄 묻기는 Enter 로, 긴 글은 Ctrl/Cmd + Enter 로
+    ta.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || e.isComposing || !(e.ctrlKey || e.metaKey || (opts.rows && !e.shiftKey))) return;
+      e.preventDefault();
+      go();
+    });
+    setTimeout(() => {
+      ta.focus();
+      if (opts.value != null) ta.select();
+    }, 0);
   }
 
   answer(v) {
@@ -6396,10 +7909,15 @@ module.exports = { askPaste };
 };
 
 __defs["plugin/preview"] = function (module, exports, require) {
-// 쓰기 미리보기 · 승인 모달. 볼트에 뭔가 만들기 전에 무엇을 만드는지 보여 주고 허락을 받는다
+// 쓰기 미리보기 · 승인 모달. 볼트에 뭔가 만들기 전에 무엇을 만들고 무엇을 고치는지 보여 주고 허락을 받는다.
+// 고치는 노트는 바뀌는 줄만 보여 준다 (초록 = 더해짐, 빨강 = 빠짐)
 const { Modal } = require('obsidian');
+const { diffLines, changedOnly } = require('../core/diff');
+
+const OPEN_MAX = 3; // 이만큼까지는 펼쳐 두고, 많으면 접어서 목록이 한눈에 들어오게
 
 class PreviewModal extends Modal {
+  // items = [{ op, path, label, content, status: 'folder' | 'new' | 'change' | 'append', prev? }]
   constructor(app, T, items, resolve) {
     super(app);
     this.T = T;
@@ -6409,26 +7927,39 @@ class PreviewModal extends Modal {
   }
 
   onOpen() {
-    const { contentEl, T } = this;
+    const { contentEl, T, items } = this;
     contentEl.addClass('lwt-preview');
+    const count = (s) => items.filter((it) => it.status === s).length;
     // 전부 wiki 안에 쓰는 거면(요리 · 청소 · 규칙 반영) 재료로 위키 노트를 만든다고 말한다
-    const wikiOnly = this.items.length > 0 && this.items.every((it) => /(^|\/)wiki(\/|$)/.test(it.path) && it.op !== 'folder');
-    contentEl.createEl('h3', { text: T.t(wikiOnly ? 'preview.titleWiki' : 'preview.title') });
+    const wikiOnly = items.length > 0 && !items.some((it) => /(^|\/)wiki\/answers\//.test(it.path)) && items.every((it) => /(^|\/)wiki(\/|$)/.test(it.path) && it.op !== 'folder');
+    contentEl.createEl('h3', { text: T.t(!count('new') && !count('folder') ? 'preview.titleChange' : wikiOnly ? 'preview.titleWiki' : 'preview.title') });
+    const sum = contentEl.createDiv({ cls: 'lwt-preview-sum' });
+    for (const s of ['folder', 'new', 'change', 'append']) if (count(s)) sum.createSpan({ cls: `lwt-badge is-${s}`, text: `${T.t('preview.' + s)} ${count(s)}` });
     const list = contentEl.createDiv({ cls: 'lwt-preview-list' });
-    for (const it of this.items) {
-      const row = list.createDiv({ cls: 'lwt-preview-item' });
-      row.createDiv({ cls: 'lwt-preview-path', text: (it.op === 'folder' ? '📁 ' : it.op === 'append' ? '＋ ' : '📄 ') + (it.label || it.path) });
-      if (it.content) {
-        const lines = it.content.split('\n');
-        row.createEl('pre', { cls: 'lwt-preview-body', text: lines.slice(0, 8).join('\n') + (lines.length > 8 ? '\n…' : '') });
-      }
-    }
+    const shown = items.filter((it) => it.status !== 'folder').length <= OPEN_MAX;
+    for (const it of items) this.row(list, it, shown);
     const btns = contentEl.createDiv({ cls: 'lwt-preview-buttons' });
     const ok = btns.createEl('button', { cls: 'mod-cta', text: T.t('preview.apply') });
     const no = btns.createEl('button', { text: T.t('preview.cancel') });
     ok.addEventListener('click', () => this.answer(true));
     no.addEventListener('click', () => this.answer(false));
     setTimeout(() => ok.focus(), 0);
+  }
+
+  row(list, it, open) {
+    const { T } = this;
+    const row = list.createEl(it.content ? 'details' : 'div', { cls: 'lwt-preview-item' });
+    if (it.content && open) row.setAttr('open', '');
+    const head = row.createEl(it.content ? 'summary' : 'div', { cls: 'lwt-preview-path' });
+    head.createSpan({ cls: `lwt-badge is-${it.status}`, text: T.t('preview.' + it.status) });
+    head.createSpan({ text: it.label || it.path });
+    if (!it.content) return;
+    const body = row.createDiv({ cls: 'lwt-preview-body' });
+    if (it.status === 'change') {
+      for (const r of changedOnly(diffLines(it.prev, it.content))) {
+        body.createDiv({ cls: `lwt-diff is-${r.type}`, text: (r.type === 'add' ? '+ ' : r.type === 'del' ? '- ' : '  ') + r.text });
+      }
+    } else body.setText(it.content.trim());
   }
 
   answer(v) {
@@ -6444,8 +7975,22 @@ class PreviewModal extends Modal {
   }
 }
 
-function confirmWrites(app, T, items) {
-  return new Promise((resolve) => new PreviewModal(app, T, items, resolve).open());
+// 쓰기마다 지금 볼트와 견주어 새 노트인지 고침인지 정한다. 달라질 게 없는 것은 뺀다
+async function confirmWrites(app, T, items) {
+  const rows = [];
+  for (const it of items) {
+    const f = app.vault.getAbstractFileByPath(it.path);
+    if (it.op === 'folder') {
+      if (!f) rows.push({ ...it, status: 'folder' });
+    } else if (it.op === 'append') rows.push({ ...it, status: 'append' });
+    else if (!f) rows.push({ ...it, status: 'new' });
+    else if (!Array.isArray(f.children)) {
+      const prev = await app.vault.read(f);
+      if (it.op !== 'note' && prev !== it.content) rows.push({ ...it, status: 'change', prev });
+    }
+  }
+  if (!rows.length) return true;
+  return new Promise((resolve) => new PreviewModal(app, T, rows, resolve).open());
 }
 
 module.exports = { confirmWrites };
@@ -6453,31 +7998,29 @@ module.exports = { confirmWrites };
 };
 
 __defs["plugin/restart"] = function (module, exports, require) {
-// "수업 처음부터": 수업만 처음부터 / 노트까지 초기화 / 취소
+// 고르는 창 둘: "수업 처음부터"(수업만 / 노트까지 / 취소) 와 예 · 아니요 한 번
 const { Modal } = require('obsidian');
 
-class RestartModal extends Modal {
-  constructor(app, T, root, resolve) {
+class ChoiceModal extends Modal {
+  // choices = [{ value, label, desc?, cls? }]. 닫으면 null
+  constructor(app, title, body, choices, resolve) {
     super(app);
-    this.T = T;
-    this.root = root;
-    this.resolve = resolve;
-    this.answered = false;
+    Object.assign(this, { title, body, choices, resolve, answered: false });
   }
 
   onOpen() {
-    const { contentEl, T } = this;
+    const { contentEl } = this;
     contentEl.addClass('lwt-restart');
-    contentEl.createEl('h3', { text: T.t('restart.title') });
-    contentEl.createEl('p', { text: T.t('restart.body', { root: this.root }) });
-    const btns = contentEl.createDiv({ cls: 'lwt-preview-buttons' });
-    const only = btns.createEl('button', { cls: 'mod-cta', text: T.t('restart.lessonsOnly') });
-    const wipe = btns.createEl('button', { cls: 'mod-warning', text: T.t('restart.wipeNotes') });
-    const no = btns.createEl('button', { text: T.t('preview.cancel') });
-    only.addEventListener('click', () => this.answer('lessons'));
-    wipe.addEventListener('click', () => this.answer('wipe'));
-    no.addEventListener('click', () => this.answer(null));
-    setTimeout(() => only.focus(), 0);
+    contentEl.createEl('h3', { text: this.title });
+    if (this.body) contentEl.createEl('p', { text: this.body });
+    const rich = this.choices.some((c) => c.desc);
+    const box = contentEl.createDiv({ cls: rich ? 'lwt-choices' : 'lwt-preview-buttons' });
+    for (const c of this.choices) {
+      const b = box.createEl('button', { cls: c.cls || '' });
+      b.createDiv({ cls: 'lwt-choice-label', text: c.label });
+      if (c.desc) b.createDiv({ cls: 'lwt-choice-desc', text: c.desc });
+      b.addEventListener('click', () => this.answer(c.value));
+    }
   }
 
   answer(v) {
@@ -6493,11 +8036,18 @@ class RestartModal extends Modal {
   }
 }
 
-function askRestart(app, T, root) {
-  return new Promise((resolve) => new RestartModal(app, T, root, resolve).open());
-}
+const choose = (app, title, body, choices) => new Promise((resolve) => new ChoiceModal(app, title, body, choices, resolve).open());
 
-module.exports = { askRestart };
+const askRestart = (app, T, root) =>
+  choose(app, T.t('restart.title'), '', [
+    { value: 'lessons', label: T.t('restart.lessonsOnly'), desc: T.t('restart.lessonsOnlyDesc') },
+    { value: 'wipe', label: T.t('restart.wipeNotes'), desc: T.t('restart.wipeNotesDesc', { root }), cls: 'is-danger' },
+    { value: null, label: T.t('preview.cancel') },
+  ]);
+
+const askYes = async (app, T, title, body, yes) => (await choose(app, title, body, [{ value: true, label: yes, cls: 'mod-cta' }, { value: null, label: T.t('preview.cancel') }])) === true;
+
+module.exports = { askRestart, askYes };
 
 };
 
@@ -6700,6 +8250,10 @@ const DEFAULT_SETTINGS = {
 const DEFAULT_STATE = {
   catX: null, // 마지막으로 둔 자리 (무대 x)
   progress: null, // 레슨 진행 (core/engine.js) — 아직 없음
+  aiMode: null, // 실제 AI 를 쓰는 방식 'folder' | 'paste' (core/realmode.js)
+  graduated: false, // 한 번이라도 수료했나 (수업을 처음부터 다시 들어도 내 위키 · 습관 코치는 남는다)
+  root: null, // 연습 폴더 이름 · 노트 언어. 처음 만들 때 굳힌다 (core/practice.js)
+  contentLang: null,
   notes: null, // 필기 노트 { lessonId, lines } (plugin/notes.js)
 };
 
@@ -6745,7 +8299,6 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'cmd.map': '진행 지도 열기',
       'cmd.resetPosition': '고양이 자리 초기화',
       'cmd.togglePet': '고양이 보이기 · 숨기기',
-      'cmd.demo': '데모: 고양이 시험',
       'menu.size.small': '작게',
       'menu.size.normal': '보통',
       'menu.size.large': '크게',
@@ -6759,9 +8312,6 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'map.allDoneSub': '이제 매일 세 줄, 주 1회 ingest. 고양이가 가끔 챙길게요.',
       'map.notStarted': '아직 시작 전',
       'map.notStartedSub': '옵시디언 사용법 기초(약 30분) → LLM Wiki 만들기(약 50분)',
-      'map.stepOf': '{n} / {total} 단계 · 약 {min}분',
-      'map.running': '수업 중…',
-      'map.replay': '처음부터 다시',
       'map.start': '시작하기',
       'map.courseA': '옵시디언 사용법 기초',
       'map.courseB': 'LLM Wiki 만들기',
@@ -6774,7 +8324,6 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'notes.empty': '고양이가 설명하는 동안 핵심만 여기에 기록해 둘게.',
       'notes.none': 'A1 부터 고양이가 설명하는 핵심을 여기에 기록해 줄게.',
       'restart.title': '수업을 처음부터',
-      'restart.body': '수업 진행만 처음으로 돌릴까요, 아니면 연습 폴더 "{root}"에 만든 노트까지 전부 지울까요? 지우는 건 휴지통으로 가요.',
       'restart.lessonsOnly': '수업만 처음부터',
       'restart.wipeNotes': '노트까지 초기화',
       'restart.wiped': '연습 폴더의 {n}개를 휴지통으로 보냈어요',
@@ -6787,7 +8336,7 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'set.sound': '효과음',
       'set.soundDesc': '말풍선 · 축하 소리',
       'set.practiceFolder': '연습 폴더 이름',
-      'set.practiceFolderDesc': '수업이 파일을 만드는 유일한 폴더. 비우면 기본 이름',
+      'set.practiceFolderDesc': '수업이 파일을 만드는 유일한 폴더. 이름을 바꾸면 이미 만든 폴더도 같이 바뀌어요. 비우면 기본 이름',
       'set.habitCoach': '수료 후 습관 챙기기',
       'set.habitCoachDesc': '코스를 마친 뒤, ingest 요일과 저녁에 세 줄을 챙겨요 (하루 2번까지)',
       'set.ingestDay': 'ingest 요일',
@@ -6814,14 +8363,13 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'engine.later': '나중에',
       'engine.laterOk': '알았어. 준비되면 맨 왼쪽 아이콘 줄의 고양이 아이콘을 눌러 줘. 거기서부터 이어서 할게.',
       'engine.allDone': '수업은 여기까지야! 이제 매일 기록하고, 일주일에 한 번 요리(ingest)만 하면 돼.',
-      'engine.declined': '알았어, 안 만들게. 준비되면 맨 왼쪽 아이콘 줄의 고양이 아이콘을 눌러 줘.',
       'engine.answerWas': '답은 "{a}" 였어.',
       'engine.undone': '되돌렸어 ({n}개).',
       'engine.nothingToUndo': '되돌릴 게 없어.',
       'replay.writing': '{name} 쓰는 중…',
-      'replay.ingestDone': '요리(ingest) 끝! wiki 에 노트 {n}개를 썼어.',
+      'replay.ingestDone': '요리(ingest) 끝! 새 노트 {a}개가 생기고, 있던 노트 {b}개가 바뀌었어.',
       'replay.queryTitle': '뭘 물어볼까?',
-      'replay.queryIntro': '질문을 하나 누르면 AI 가 위키를 읽고 출처를 달아 답해. 다른 질문도 눌러 보고, 다 봤으면 "넘어가기".',
+      'replay.queryIntro': '질문을 하나 누르면 AI 가 위키를 읽고 출처를 달아 답해. 다른 질문도 눌러 보고, 다 봤으면 맨 아래 버튼을 눌러 줘.',
       'replay.sources': '출처',
       'replay.save': '위키에 저장',
       'replay.close': '닫기',
@@ -6844,21 +8392,21 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'real.checkPrompt': '지금 작업 폴더에 뭐가 있는지 알려줘',
       'real.checkSay': '클로드 창에 붙여넣어 봐. raw 랑 wiki 를 말하면 연결된 거야.',
       'real.ingestFolderTitle': '실제 요리(ingest) 한 번',
-      'real.ingestFolderBody': '클로드 코워크 대화창에 아래 문장을 붙여넣으면 돼. 클로드가 규칙 파일(AGENTS.md)을 읽고 raw 폴더의 새 재료(raw 폴더 속 파일)를 요리(ingest)해서 wiki 에 노트를 쓸 거야.\n\n`{root}/AGENTS.md 를 읽고 raw 의 새 재료를 ingest 해 줘`\n\n"이 범위로 할까요?" 하고 물으면 훑어보고 진행. wiki 에 새 노트가 생기면 고양이가 알아차릴게.\n\n붙여넣었으면 **다 했어**를 눌러 줘.',
+      'real.ingestFolderBody': '클로드 코워크 대화창에 아래 문장을 붙여넣으면 돼. 클로드가 규칙 파일(AGENTS.md)을 읽고 raw 폴더의 새 재료(raw 폴더 속 파일)를 요리(ingest)해서 wiki 에 노트를 쓸 거야.\n\n`{root}/AGENTS.md 를 읽고 raw 의 새 재료를 ingest 해 줘`\n\n"이 범위로 할까요?" 하고 물으면 훑어보고 진행. wiki 에 새 노트가 생기면 고양이가 알아차릴게.',
       'real.ingestPrompt': '{root}/AGENTS.md 를 읽고 raw 폴더의 새 재료를 ingest 해 줘. 결과 노트는 wiki 폴더에 써 주고, wiki/index.md 와 wiki/log.md 도 갱신해 줘.',
       'real.copyPrompt': '프롬프트 복사',
       'real.waitFolder': '붙여넣고 기다려 봐. wiki 에 새 노트가 생기면 바로 알려 줄게.',
       'real.pasteTitle': 'AI 에게 줄 묶음',
-      'real.pasteBody': '규칙 파일(AGENTS.md) + 목차(index.md) + 아직 요리(ingest) 안 한 재료(raw 폴더 속 파일) {n}개를 글 한 덩어리로 묶었어.\n\n**프롬프트 복사** → 평소 쓰는 AI 채팅에 붙여넣기 → AI 의 답을 통째로 복사 → 다시 여기로.',
+      'real.pasteBody': '규칙 파일(AGENTS.md) + 목차(index.md) + 지금 있는 노트 + 아직 요리(ingest) 안 한 재료(raw 폴더 속 파일) {n}개를 글 한 덩어리로 묶었어.\n\n{list}\n\n**프롬프트 복사** → 평소 쓰는 AI 채팅에 붙여넣기 → AI 의 답을 통째로 복사 → 다시 여기로.',
       'real.pasteSay': 'AI 답이 오면 전부 복사해서, 뜨는 창에 붙여넣어 줘.',
       'real.noFresh': 'raw 폴더에 아직 요리(ingest) 안 한 재료(raw 폴더 속 파일)가 없어. 하나 넣고 다시 불러 줘.',
       'real.noBlocks': '답에 노트를 나누는 표시가 없어서 노트 하나로 받아 뒀어. 나중에 AI 에게 나눠 달라고 해도 돼.',
       'real.rawAnswerName': '받은 답 {stamp}',
       'real.skipped': 'wiki 밖 경로 {n}개는 건너뛰었어요',
-      'real.pages': '개',
+      'real.pages': '노트 {n}개',
       'real.applied': 'wiki 에 노트 {n}개를 넣었어. 실제 요리(ingest) 끝!',
       'real.copied': '복사했어요. AI 채팅에 붙여넣으세요',
-      'real.copyFailed': '복사가 안 됐어요. 카드 내용을 직접 복사해 주세요',
+      'real.copyFailed': '복사가 안 됐어요. 아래 글을 골라 두었으니 직접 복사해 주세요',
       'real.cardsTitle': '수료 선물 — 매일 쓸 문장 3개',
       'real.cardsBody': '버튼을 누르면 복사돼. AI 채팅에 붙여넣기만 하면 돼.',
       'real.card1': '이번 주 정리',
@@ -6879,18 +8427,128 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'poke.0': '응?',
       'poke.1': '나 여기 있어.',
       'poke.2': '같이 하자.',
-      'demo.hello': '안녕! 나는 위키 룸메이트 고양이야.||위키 보고 왔지?',
-      'demo.ask': '옵시디언은 처음이야?',
-      'demo.yes': '응, 처음',
-      'demo.no': '좀 써 봤어',
-      'demo.first': '그럼 기초부터 같이 가자.',
-      'demo.notFirst': '좋아, 그럼 바로 위키로.',
-      'demo.goFolder': '저기 raw 폴더로 가 볼게.',
-      'demo.point': '여기가 raw 폴더야',
-      'demo.noExplorer': '파일 탐색기가 안 보여서 못 가리키겠어. 왼쪽 패널을 열어 줘.',
-      'demo.carry': '샘플 글을 물고 raw 로 옮겨 볼게.',
-      'demo.busy': '잠깐, 요리(ingest) 중…',
-      'demo.done': '끝! 시험 통과.',
+      'task.title': '지금 할 일',
+      'task.again': '설명 다시 보기',
+      'task.hint': '힌트',
+      'task.help': '대신 해 줘',
+      'os.win': '윈도우 폴더 창',
+      'os.mac': 'Finder 창',
+      'cmd.next': '다음 말풍선',
+      'cmd.prev': '이전 말풍선',
+      'cmd.review': '복습 퀴즈 풀기',
+      'cmd.cook': '내 위키: 요리(ingest)하기',
+      'cmd.ask': '내 위키: 물어보기(query)',
+      'cmd.clean': '내 위키: 청소(lint)하기',
+      'cmd.today': '내 위키: 오늘 세 줄 쓰기',
+      'map.againLabel': '다시 보는 레슨',
+      'map.job': '지금 하는 일',
+      'map.pause': '잠깐 멈추기',
+      'map.stopJob': '그만두기',
+      'map.min': '약 {min}분',
+      'map.minLeft': '약 {min}분 남음',
+      'map.bookmark': '책갈피: {title}',
+      'map.toBookmark': '하던 자리로',
+      'map.fromStart': '이 레슨 처음부터',
+      'map.noNote': '"{name}" 노트를 못 찾았어요',
+      'map.row.done': '{title}, 마침. 누르면 다시 보기',
+      'map.row.cur': '{title}, 하는 중. 누르면 이어 하기',
+      'map.row.todo': '{title}, 누르면 시작',
+      'map.row.locked': '{title}, 잠김',
+      'job.quiz': '복습 퀴즈',
+      'job.cook': '요리(ingest)',
+      'job.ask': '물어보기(query)',
+      'job.clean': '위키 청소(lint)',
+      'quiz.title': '복습 퀴즈',
+      'quiz.due': '잊을 때쯤 된 문제 {n}개',
+      'quiz.go': '풀기',
+      'quiz.none': '오늘 복습할 문제가 없어요',
+      'quiz.result': '{n}개 중 {ok}개를 한 번에 맞혔어.',
+      'quiz.again': '헷갈린 레슨은 이거야: {list}. 진행 지도에서 누르면 다시 볼 수 있어.',
+      'notes.pick': '필기를 볼 레슨',
+      'notes.save': '필기를 노트로 저장',
+      'notes.saved': '"{name}" 노트로 저장했어요',
+      'notes.already': '이미 저장한 "{name}" 노트를 열었어요',
+      'restart.lessonsOnlyDesc': '진행과 복습 기록만 처음으로 돌려요. 만든 노트는 그대로 두고, 수업이 그 노트를 옛 내용으로 덮지 않아요.',
+      'restart.wipeNotesDesc': '연습 폴더 "{root}"를 통째로 휴지통에 보내고 처음부터 시작해요. 직접 넣은 재료와 노트도 같이 지워져요.',
+      'set.folderTaken': '"{name}" 폴더가 이미 있어서 이름을 바꾸지 않았어요',
+      'set.languageKept': '고양이 말이 바뀌었어요. "{root}"에 이미 만든 노트는 처음 언어 그대로 써요.',
+      'set.aiMode': '내 위키에 쓸 AI',
+      'set.aiModeDesc': '요리 · 물어보기 · 청소를 어떤 방식으로 할지. 폴더를 연결한 클로드 앱, 또는 복사 · 붙여넣기',
+      'set.aiModeAsk': '처음 쓸 때 묻기',
+      'habit.cook': '지금 하자',
+      'engine.welcomeBack': '다시 왔네! "{title}" 하던 데부터 이어서 할게.',
+      'engine.already': '"{task}"는 이미 해 뒀네. 바로 넘어갈게.',
+      'engine.recapTitle': '오늘 배운 것: {title}',
+      'engine.nextBtn': '다음: {title} ({min}분)',
+      'engine.backTo': '하던 레슨으로: {title}',
+      'engine.finishOk': '좋아',
+      'engine.paused': '수업을 멈췄어요. 고양이 아이콘을 누르면 이어서 해요',
+      'engine.error': '문제가 생겨서 멈췄어요. 고양이 아이콘을 누르면 이어서 해요. ({why})',
+      'engine.declinedAsk': '아직 아무것도 안 바꿨어. 만들 것을 다시 볼래?',
+      'engine.showAgain': '다시 볼래',
+      'engine.skipCanceled': '건너뛰지 않았어요',
+      'engine.undoAsk': '"{title}"에서 만든 것을 되돌릴까요?',
+      'engine.undoAskBody': '이 레슨이 만든 노트는 휴지통으로 가고, 고친 노트는 전 내용으로 돌아가요. 레슨은 처음부터 다시 들을 수 있어요.',
+      'engine.undoYes': '되돌리기',
+      'engine.undoLater': '뒤 레슨({id})이 이 노트들 위에 더 썼어요. {id} 부터 차례로 되돌려 주세요.',
+      'replay.reading': '{name} 읽는 중…',
+      'replay.kept': '이 단계의 노트는 이미 위키에 있어서 그대로 뒀어. 어떻게 하는지만 다시 보여 준 거야.',
+      'replay.ingestDoneNew': '요리(ingest) 끝! wiki 에 새 노트 {a}개가 생겼어.',
+      'replay.queryDone': '다 봤어',
+      'preview.titleChange': '있던 노트를 이렇게 고칠게',
+      'preview.folder': '폴더',
+      'preview.new': '새 노트',
+      'preview.change': '고침',
+      'preview.append': '덧붙임',
+      'paste.isPrompt': '이건 내가 준 프롬프트야. AI 채팅에 붙여넣고, **AI 가 한 답**을 복사해서 가져와 줘.',
+      'real.copySelf': '직접 복사하기',
+      'real.pasteMore': '한 번에 다 넣기엔 길어서 나머지 {n}개는 다음 요리 때 할게.',
+      'real.rescueTitle': '어디서 막혔어?',
+      'real.rescueBody': '1. 클로드가 폴더를 못 찾으면: 코워크에서 "{vault}" 폴더가 골라져 있는지 봐.\n2. 허용할지 묻고 멈춰 있으면: 클로드 창에서 허용을 눌러.\n3. 문장을 잃어버렸으면: 다시 복사해 줄게.\n\n그래도 안 되면 복사 · 붙여넣기로 바꿔서 할 수 있어.',
+      'real.copyAgain': '문장 다시 복사',
+      'real.switchPaste': '복사 · 붙여넣기로 바꾸기',
+      'real.settled': 'AI 가 다 썼어. 새 노트 {a}개, 고친 노트 {b}개. 실제 요리(ingest) 끝!',
+      'real.askPrompt': '{root}/AGENTS.md 의 규칙대로, {root}/wiki 를 읽고 답해 줘. 먼저 wiki/index.md 를 보고 관련 노트를 읽은 다음, 어느 노트를 보고 답했는지 출처를 달아 줘. 기록에 없으면 없다고 말해 줘.\n\n질문: {q}',
+      'hub.title': '내 위키',
+      'hub.raws': '재료',
+      'hub.notes': '노트',
+      'hub.links': '연결고리',
+      'hub.fresh': '아직 요리(ingest) 안 한 재료 {n}개',
+      'hub.orphans': '고아 노트 {n}개: {name}',
+      'hub.missing': '이름만 있고 아직 없는 노트 {n}개: {name}',
+      'hub.tidy': '잘 이어져 있어요',
+      'hub.noLines': '오늘 세 줄은 아직이에요',
+      'hub.later': '수료하면 여기서 바로 요리하고 물어볼 수 있어요',
+      'hub.today': '오늘 세 줄',
+      'hub.cook': '요리하기',
+      'hub.ask': '물어보기',
+      'hub.clean': '청소하기',
+      'hub.mode': '쓰는 AI: {mode}',
+      'hub.noMode': '쓸 AI 는 처음에 한 번 물어볼게요',
+      'hub.noNotes': 'wiki 에 아직 노트가 없어. 요리(ingest)부터 하자.',
+      'hub.undo': '마지막 작업 되돌리기',
+      'hub.undoAsk': '"내 위키"에서 마지막으로 쓴 것을 되돌릴까요?',
+      'hub.undoAskBody': '그때 만든 노트는 휴지통으로 가고, 고친 노트는 그 전 내용으로 돌아가요. 그 뒤에 고친 내용도 함께 사라져요.',
+      'hub.introTitle': '수료 선물: 내 위키 칸',
+      'hub.introBody': '오른쪽 진행 지도에 **내 위키** 칸이 열렸어. 네 AI 는 볼트를 직접 못 읽으니까, 필요한 노트까지 내가 묶어 줄게.\n\n1. **오늘 세 줄**: raw 폴더에 오늘 노트를 열어 줘.\n2. **요리하기**: 새 재료(raw 폴더 속 파일)를 요리(ingest)해.\n3. **물어보기**: 질문과 관련 있는 노트를 같이 묶어 줘.\n4. **청소하기**: 어긋난 말과 빠진 노트를 찾아.',
+      'hub.askTitle': '위키에 물어보기',
+      'hub.askHelp': '평소 말로 적으면 돼요. 위키의 관련 노트를 묶어서 AI 에게 줄 글을 만들어 드려요.',
+      'hub.askPlaceholder': '예: 지난달에 일정을 왜 미뤘지?',
+      'hub.askGo': '질문 만들기',
+      'hub.askFolderBody': '질문을 담은 문장을 복사해서 클로드 코워크 대화창에 붙여넣어 줘. 답이 마음에 들면 "이 답을 위키에 저장해 줘"라고 하면 돼.',
+      'hub.askFolderSay': '붙여넣고 답을 읽어 봐. 출처로 적힌 노트를 열어서 맞는지 확인하는 것도 잊지 마.',
+      'hub.askPasteBody': '질문과 규칙, 관련 있는 노트를 한 덩어리로 묶었어.\n\n**프롬프트 복사** → 평소 쓰는 AI 채팅에 붙여넣고 답을 읽어 봐.',
+      'hub.askKeep': '답을 받았어? 다시 꺼내 볼 만하면 위키에 저장해 두자.',
+      'hub.askSave': '답 저장하기',
+      'hub.askDone': '됐어',
+      'hub.askSaveHelp': 'AI 의 답을 전부 복사해서 붙여넣으세요. wiki 안 답변 폴더(answers)에 저장해요.',
+      'hub.cleanTitle': '위키 청소(lint)',
+      'hub.cleanFolderBody': '문장을 복사해서 클로드 코워크 대화창에 붙여넣어 줘. 클로드가 찾은 것을 먼저 말해 주면, 고칠 것만 골라서 고쳐 달라고 하면 돼.',
+      'hub.cleanFolderSay': '붙여넣고 결과를 읽어 봐. 무엇을 고칠지는 네가 정하는 거야.',
+      'hub.cleanPasteBody': '규칙과 목차, 지금 있는 노트를 한 덩어리로 묶었어.\n\n**프롬프트 복사** → 평소 쓰는 AI 채팅에 붙여넣기 → AI 의 답을 통째로 복사 → 다시 여기로. 고치기 전에 바뀌는 줄을 보여 줄게.',
+      'hub.cleanHelp': 'AI 의 답을 전부 복사해서 붙여넣으세요. 무엇이 바뀌는지 먼저 보여 드려요.',
+      'hub.cleanNothing': '답에 고칠 노트가 없어서 아무것도 안 바꿨어. AI 가 말로 알려 준 게 있으면 읽어 봐.',
+      'hub.cleaned': '청소 끝! 노트 {n}개를 고쳤어.',
     },
     en: {
       'pet.clickNext': 'Click to continue →',
@@ -6907,7 +8565,6 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'cmd.map': 'Open the progress map',
       'cmd.resetPosition': 'Reset cat position',
       'cmd.togglePet': 'Show / hide the cat',
-      'cmd.demo': 'Demo: cat test',
       'menu.size.small': 'Small',
       'menu.size.normal': 'Normal',
       'menu.size.large': 'Large',
@@ -6921,9 +8578,6 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'map.allDoneSub': 'From now on: three lines a day, one ingest a week. The cat will check in now and then.',
       'map.notStarted': 'Not started yet',
       'map.notStartedSub': 'Obsidian Basics (about 30 min) → Build an LLM Wiki (about 50 min)',
-      'map.stepOf': 'Step {n} / {total} · about {min} min',
-      'map.running': 'In a lesson…',
-      'map.replay': 'Start over',
       'map.start': 'Start',
       'map.courseA': 'Obsidian Basics',
       'map.courseB': 'Build an LLM Wiki',
@@ -6936,7 +8590,6 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'notes.empty': 'While the cat explains, I\'ll write down just the key points here.',
       'notes.none': 'Starting with A1, I\'ll write down the key points the cat explains here.',
       'restart.title': 'Restart from the beginning',
-      'restart.body': 'Reset only the lesson progress, or also delete every note made in the practice folder "{root}"? Deleted notes go to the trash.',
       'restart.lessonsOnly': 'Reset lessons only',
       'restart.wipeNotes': 'Reset notes too',
       'restart.wiped': 'Moved {n} item(s) from the practice folder to the trash',
@@ -6949,7 +8602,7 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'set.sound': 'Sound effects',
       'set.soundDesc': 'Speech bubble and celebration sounds',
       'set.practiceFolder': 'Practice folder name',
-      'set.practiceFolderDesc': 'The only folder the lessons create files in. Leave empty for the default name',
+      'set.practiceFolderDesc': 'The only folder the lessons create files in. Renaming it here renames the existing folder too. Leave empty for the default name',
       'set.habitCoach': 'Habit reminders after graduation',
       'set.habitCoachDesc': 'After the course, reminds you on ingest day and about three lines in the evening (at most twice a day)',
       'set.ingestDay': 'Ingest day',
@@ -6976,14 +8629,13 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'engine.later': 'Later',
       'engine.laterOk': 'Got it. When you\'re ready, click the cat icon in the ribbon on the far left. We\'ll pick up from there.',
       'engine.allDone': 'That\'s the end of class! From here, just write things down every day and cook (ingest) once a week.',
-      'engine.declined': 'Okay, I won\'t create it. When you\'re ready, click the cat icon in the ribbon on the far left.',
       'engine.answerWas': 'The answer was "{a}".',
       'engine.undone': 'Undone ({n} item(s)).',
       'engine.nothingToUndo': 'Nothing to undo.',
       'replay.writing': 'Writing {name}…',
-      'replay.ingestDone': 'Cooking (ingest) done! I wrote {n} note(s) in wiki.',
+      'replay.ingestDone': 'Cooking (ingest) done! {a} new note(s), and {b} existing note(s) changed.',
       'replay.queryTitle': 'What should we ask?',
-      'replay.queryIntro': 'Click a question and the AI reads the wiki and answers with sources. Try the other questions too, and when you\'re done, click "Move on".',
+      'replay.queryIntro': 'Click a question and the AI reads the wiki and answers with sources. Try the other questions too, and when you\'re done, click the last button.',
       'replay.sources': 'Sources',
       'replay.save': 'Save to wiki',
       'replay.close': 'Close',
@@ -7006,21 +8658,21 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'real.checkPrompt': 'Tell me what\'s in the current working folder',
       'real.checkSay': 'Paste it into the Claude window. If it mentions raw and wiki, you\'re connected.',
       'real.ingestFolderTitle': 'One real cook (ingest)',
-      'real.ingestFolderBody': 'Paste the sentence below into the Claude Cowork chat. Claude will read the rules file (AGENTS.md), cook (ingest) the new ingredients in the raw folder, and write notes in wiki.\n\n`Read {root}/AGENTS.md and ingest the new ingredients in raw`\n\nIf it asks something like "Should I go with this scope?", skim it and go ahead. The cat will notice when new notes show up in wiki.\n\nOnce you\'ve pasted it, click **Done**.',
+      'real.ingestFolderBody': 'Paste the sentence below into the Claude Cowork chat. Claude will read the rules file (AGENTS.md), cook (ingest) the new ingredients in the raw folder, and write notes in wiki.\n\n`Read {root}/AGENTS.md and ingest the new ingredients in raw`\n\nIf it asks something like "Should I go with this scope?", skim it and go ahead. The cat will notice when new notes show up in wiki.',
       'real.ingestPrompt': 'Read {root}/AGENTS.md and ingest the new ingredients in the raw folder. Write the resulting notes in the wiki folder, and update wiki/index.md and wiki/log.md too.',
       'real.copyPrompt': 'Copy prompt',
       'real.waitFolder': 'Paste it and wait. I\'ll tell you as soon as a new note shows up in wiki.',
       'real.pasteTitle': 'A bundle for your AI',
-      'real.pasteBody': 'I bundled the rules file (AGENTS.md) + contents (index.md) + {n} uncooked ingredient(s) (files in the raw folder) into one block of text.\n\n**Copy prompt** → paste into your usual AI chat → copy the AI\'s whole answer → come back here.',
+      'real.pasteBody': 'I bundled the rules file (AGENTS.md) + contents (index.md) + your current notes + {n} uncooked ingredient(s) (files in the raw folder) into one block of text.\n\n{list}\n\n**Copy prompt** → paste into your usual AI chat → copy the AI\'s whole answer → come back here.',
       'real.pasteSay': 'When the AI answers, copy all of it and paste it into the window that opens.',
       'real.noFresh': 'There are no uncooked ingredients in the raw folder yet. Add one and call me again.',
       'real.noBlocks': 'The answer had no markers splitting it into notes, so I saved it as one note. You can ask the AI to split it later.',
       'real.rawAnswerName': 'Received answer {stamp}',
       'real.skipped': 'Skipped {n} path(s) outside wiki',
-      'real.pages': 'notes',
+      'real.pages': '{n} note(s)',
       'real.applied': 'Put {n} note(s) in wiki. Real cooking (ingest) done!',
       'real.copied': 'Copied. Paste it into your AI chat',
-      'real.copyFailed': 'Couldn\'t copy. Please copy the card text yourself',
+      'real.copyFailed': 'Couldn\'t copy. The text below is selected, so please copy it yourself',
       'real.cardsTitle': 'Graduation gift — 3 sentences for every day',
       'real.cardsBody': 'Click a button to copy. Then just paste it into your AI chat.',
       'real.card1': 'This week\'s cooking',
@@ -7041,18 +8693,128 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'poke.0': 'Hm?',
       'poke.1': 'I\'m right here.',
       'poke.2': 'Let\'s do this together.',
-      'demo.hello': 'Hi! I\'m your wiki roommate cat.||You\'re here because of the wiki, right?',
-      'demo.ask': 'Is this your first time in Obsidian?',
-      'demo.yes': 'Yes, first time',
-      'demo.no': 'I\'ve used it a bit',
-      'demo.first': 'Then let\'s start with the basics together.',
-      'demo.notFirst': 'Great, straight to the wiki then.',
-      'demo.goFolder': 'I\'ll walk over to the raw folder.',
-      'demo.point': 'This is the raw folder',
-      'demo.noExplorer': 'I can\'t see the File explorer, so I can\'t point at it. Please open the left sidebar.',
-      'demo.carry': 'I\'ll carry the sample note over to raw.',
-      'demo.busy': 'One sec, cooking (ingest)…',
-      'demo.done': 'Done! Test passed.',
+      'task.title': 'To do now',
+      'task.again': 'Show that again',
+      'task.hint': 'Hint',
+      'task.help': 'Do it for me',
+      'os.win': 'a Windows folder window',
+      'os.mac': 'a Finder window',
+      'cmd.next': 'Next bubble',
+      'cmd.prev': 'Previous bubble',
+      'cmd.review': 'Take the review quiz',
+      'cmd.cook': 'My wiki: cook (ingest)',
+      'cmd.ask': 'My wiki: ask (query)',
+      'cmd.clean': 'My wiki: clean up (lint)',
+      'cmd.today': 'My wiki: write today\'s three lines',
+      'map.againLabel': 'Reviewing',
+      'map.job': 'In progress',
+      'map.pause': 'Pause',
+      'map.stopJob': 'Stop',
+      'map.min': 'About {min} min',
+      'map.minLeft': 'About {min} min left',
+      'map.bookmark': 'Bookmark: {title}',
+      'map.toBookmark': 'Back to my place',
+      'map.fromStart': 'Restart this lesson',
+      'map.noNote': 'Couldn\'t find the note "{name}"',
+      'map.row.done': '{title}, done. Click to review',
+      'map.row.cur': '{title}, in progress. Click to continue',
+      'map.row.todo': '{title}. Click to start',
+      'map.row.locked': '{title}, locked',
+      'job.quiz': 'Review quiz',
+      'job.cook': 'Cooking (ingest)',
+      'job.ask': 'Asking (query)',
+      'job.clean': 'Wiki cleanup (lint)',
+      'quiz.title': 'Review quiz',
+      'quiz.due': '{n} question(s) you may be about to forget',
+      'quiz.go': 'Start',
+      'quiz.none': 'Nothing to review today',
+      'quiz.result': 'You got {ok} of {n} on the first try.',
+      'quiz.again': 'These lessons tripped you up: {list}. Click them in the course map to see them again.',
+      'notes.pick': 'Lesson to show notes for',
+      'notes.save': 'Save as a note',
+      'notes.saved': 'Saved as the note "{name}"',
+      'notes.already': 'Opened the note you already saved, "{name}"',
+      'restart.lessonsOnlyDesc': 'Resets only your progress and review record. Your notes stay, and the lessons won\'t overwrite them with older content.',
+      'restart.wipeNotesDesc': 'Moves the whole practice folder "{root}" to the trash and starts over. Ingredients and notes you added yourself go too.',
+      'set.folderTaken': 'A folder named "{name}" already exists, so the name wasn\'t changed',
+      'set.languageKept': 'The cat\'s language has changed. Notes in "{root}" keep the language they were created in.',
+      'set.aiMode': 'AI for my wiki',
+      'set.aiModeDesc': 'How cooking, asking and cleanup work: the Claude app with your folder connected, or copy and paste',
+      'set.aiModeAsk': 'Ask on first use',
+      'habit.cook': 'Let\'s do it',
+      'engine.welcomeBack': 'You\'re back! Let\'s pick up "{title}" where we left off.',
+      'engine.already': '"{task}" is already done. Let\'s move on.',
+      'engine.recapTitle': 'What you learned: {title}',
+      'engine.nextBtn': 'Next: {title} ({min} min)',
+      'engine.backTo': 'Back to: {title}',
+      'engine.finishOk': 'Great',
+      'engine.paused': 'Paused. Click the cat icon to continue',
+      'engine.error': 'Something went wrong and the lesson stopped. Click the cat icon to continue. ({why})',
+      'engine.declinedAsk': 'Nothing has changed yet. Want to look at it again?',
+      'engine.showAgain': 'Show it again',
+      'engine.skipCanceled': 'Didn\'t skip',
+      'engine.undoAsk': 'Undo what "{title}" made?',
+      'engine.undoAskBody': 'Notes this lesson made go to the trash, and notes it changed go back to how they were. You can take the lesson again from the start.',
+      'engine.undoYes': 'Undo',
+      'engine.undoLater': 'A later lesson ({id}) built on these notes. Undo from {id} first, in order.',
+      'replay.reading': 'Reading {name}…',
+      'replay.kept': 'The notes from this step are already in your wiki, so I left them as they are. This was just a replay.',
+      'replay.ingestDoneNew': 'Cooking (ingest) done! {a} new note(s) in wiki.',
+      'replay.queryDone': 'I\'m done',
+      'preview.titleChange': 'I\'ll update these notes',
+      'preview.folder': 'Folder',
+      'preview.new': 'New',
+      'preview.change': 'Changed',
+      'preview.append': 'Added to',
+      'paste.isPrompt': 'That\'s the prompt I gave you. Paste it into your AI chat, then bring back **the AI\'s answer**.',
+      'real.copySelf': 'Copy it yourself',
+      'real.pasteMore': 'It\'s too long for one go, so the other {n} will wait for the next cooking.',
+      'real.rescueTitle': 'Where are you stuck?',
+      'real.rescueBody': '1. If Claude can\'t find the folder: check that "{vault}" is selected in Cowork.\n2. If it\'s waiting for permission: click allow in the Claude window.\n3. If you lost the sentence: I\'ll copy it again.\n\nStill stuck? We can switch to copy and paste.',
+      'real.copyAgain': 'Copy it again',
+      'real.switchPaste': 'Switch to copy and paste',
+      'real.settled': 'The AI is done: {a} new note(s), {b} updated. Real cooking (ingest) done!',
+      'real.askPrompt': 'Following the rules in {root}/AGENTS.md, read {root}/wiki and answer. Look at wiki/index.md first, read the related notes, and cite the notes you used. If it\'s not in the records, tell me so.\n\nQuestion: {q}',
+      'hub.title': 'My wiki',
+      'hub.raws': 'Ingredients',
+      'hub.notes': 'Notes',
+      'hub.links': 'Links',
+      'hub.fresh': '{n} ingredient(s) not cooked (ingested) yet',
+      'hub.orphans': '{n} orphan note(s): {name}',
+      'hub.missing': '{n} note(s) linked but not written yet: {name}',
+      'hub.tidy': 'Everything is nicely linked',
+      'hub.noLines': 'No three lines yet today',
+      'hub.later': 'After you graduate, you can cook and ask right here',
+      'hub.today': 'Three lines',
+      'hub.cook': 'Cook',
+      'hub.ask': 'Ask',
+      'hub.clean': 'Clean up',
+      'hub.mode': 'AI: {mode}',
+      'hub.noMode': 'I\'ll ask which AI you use the first time',
+      'hub.noNotes': 'There are no notes in wiki yet. Let\'s cook (ingest) first.',
+      'hub.undo': 'Undo last change',
+      'hub.undoAsk': 'Undo the last change made from "My wiki"?',
+      'hub.undoAskBody': 'Notes it made go to the trash, and notes it changed go back to how they were. Edits made after that are lost too.',
+      'hub.introTitle': 'Graduation gift: My wiki',
+      'hub.introBody': 'The **My wiki** box is now open in the course map on the right. Your AI can\'t read your vault directly, so I\'ll bundle the notes it needs.\n\n1. **Three lines**: opens today\'s note in the raw folder.\n2. **Cook**: cooks (ingests) new ingredients (files in the raw folder).\n3. **Ask**: bundles the notes related to your question.\n4. **Clean up**: finds contradictions and missing notes.',
+      'hub.askTitle': 'Ask the wiki',
+      'hub.askHelp': 'Write it the way you\'d say it. I\'ll turn it into a prompt for your AI, with the wiki to answer from.',
+      'hub.askPlaceholder': 'e.g. Why did we push the schedule last month?',
+      'hub.askGo': 'Make the prompt',
+      'hub.askFolderBody': 'Copy the prompt with your question and paste it into the Claude Cowork chat. If you like the answer, say "Save this answer to the wiki."',
+      'hub.askFolderSay': 'Paste it and read the answer. Don\'t forget to open the cited notes and check.',
+      'hub.askPasteBody': 'I bundled your question, the rules and the related notes.\n\n**Copy prompt** → paste it into your usual AI chat and read the answer.',
+      'hub.askKeep': 'Got your answer? If it\'s worth coming back to, let\'s save it to the wiki.',
+      'hub.askSave': 'Save the answer',
+      'hub.askDone': 'No need',
+      'hub.askSaveHelp': 'Copy the AI\'s whole answer and paste it here. It goes into the answers folder in wiki.',
+      'hub.cleanTitle': 'Wiki cleanup (lint)',
+      'hub.cleanFolderBody': 'Copy the sentence and paste it into the Claude Cowork chat. Claude tells you what it found first; then ask it to fix only what you choose.',
+      'hub.cleanFolderSay': 'Paste it and read what comes back. You decide what gets fixed.',
+      'hub.cleanPasteBody': 'I bundled the rules, the contents and your current notes.\n\n**Copy prompt** → paste into your usual AI chat → copy the AI\'s whole answer → come back here. I\'ll show you every changed line before anything is fixed.',
+      'hub.cleanHelp': 'Copy the AI\'s whole answer and paste it here. You\'ll see what changes first.',
+      'hub.cleanNothing': 'There were no notes to fix in the answer, so nothing changed. If the AI pointed something out in words, give it a read.',
+      'hub.cleaned': 'All cleaned up! {n} note(s) fixed.',
     },
     zh: {
       'pet.clickNext': '点击继续 →',
@@ -7069,7 +8831,6 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'cmd.map': '打开进度地图',
       'cmd.resetPosition': '重置猫的位置',
       'cmd.togglePet': '显示 · 隐藏猫',
-      'cmd.demo': '演示：测试猫',
       'menu.size.small': '小',
       'menu.size.normal': '中',
       'menu.size.large': '大',
@@ -7083,9 +8844,6 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'map.allDoneSub': '接下来每天三行，每周一次 ingest。猫会时不时提醒你。',
       'map.notStarted': '尚未开始',
       'map.notStartedSub': 'Obsidian 基础（约 30 分钟）→ 制作 LLM Wiki（约 50 分钟）',
-      'map.stepOf': '第 {n} / {total} 步 · 约 {min} 分钟',
-      'map.running': '上课中…',
-      'map.replay': '从头再来',
       'map.start': '开始',
       'map.courseA': 'Obsidian 基础',
       'map.courseB': '制作 LLM Wiki',
@@ -7098,7 +8856,6 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'notes.empty': '猫讲解的时候，我只把要点记在这里。',
       'notes.none': '从 A1 开始，我会把猫讲的要点记在这里。',
       'restart.title': '从头开始课程',
-      'restart.body': '只把课程进度重置，还是连练习文件夹“{root}”里建的笔记也全部删除？删除的内容会移到回收站。',
       'restart.lessonsOnly': '只重置课程',
       'restart.wipeNotes': '连笔记一起重置',
       'restart.wiped': '已把练习文件夹里的 {n} 项移到回收站',
@@ -7111,7 +8868,7 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'set.sound': '音效',
       'set.soundDesc': '对话气泡 · 庆祝的声音',
       'set.practiceFolder': '练习文件夹名称',
-      'set.practiceFolderDesc': '课程唯一会创建文件的文件夹。留空则使用默认名称',
+      'set.practiceFolderDesc': '课程唯一会创建文件的文件夹。在这里改名，已建的文件夹也会一起改名。留空则使用默认名称',
       'set.habitCoach': '结业后的习惯提醒',
       'set.habitCoachDesc': '学完课程后，在 ingest 日提醒烹饪，在晚上提醒写三行（每天最多两次）',
       'set.ingestDay': 'ingest 日',
@@ -7138,14 +8895,13 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'engine.later': '稍后',
       'engine.laterOk': '好。准备好了就点最左边图标栏里的猫图标，我们从这里接着来。',
       'engine.allDone': '课程就到这里！之后只要每天记录，每周烹饪（ingest）一次就行。',
-      'engine.declined': '好，那就不建了。准备好了就点最左边图标栏里的猫图标。',
       'engine.answerWas': '答案是“{a}”。',
       'engine.undone': '撤销好了（{n} 项）。',
       'engine.nothingToUndo': '没有可以撤销的。',
       'replay.writing': '正在写 {name}…',
-      'replay.ingestDone': '烹饪（ingest）完成！在 wiki 里写了 {n} 篇笔记。',
+      'replay.ingestDone': '烹饪（ingest）完成！新增 {a} 篇笔记，修改了 {b} 篇已有笔记。',
       'replay.queryTitle': '想问什么？',
-      'replay.queryIntro': '点一个问题，AI 就会读维基，附上出处来回答。其他问题也可以点点看，都看完了就点“下一步”。',
+      'replay.queryIntro': '点一个问题，AI 就会读维基，附上出处来回答。其他问题也可以点点看，都看完了就点最下面的按钮。',
       'replay.sources': '出处',
       'replay.save': '保存到维基',
       'replay.close': '关闭',
@@ -7168,21 +8924,21 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'real.checkPrompt': '告诉我当前工作文件夹里有什么',
       'real.checkSay': '粘贴到 Claude 窗口里试试。它提到 raw 和 wiki 就说明连上了。',
       'real.ingestFolderTitle': '真正烹饪（ingest）一次',
-      'real.ingestFolderBody': '把下面这句粘贴到 Claude Cowork 的对话框里就行。Claude 会读规则文件（AGENTS.md），把 raw 文件夹里的新食材（raw 文件夹里的文件）烹饪（ingest）好，在 wiki 里写成笔记。\n\n`读一下 {root}/AGENTS.md，然后 ingest raw 里的新食材`\n\n如果它问“按这个范围做吗？”，看一眼就继续。wiki 里出现新笔记时，我会发现的。\n\n粘贴好了就点**做好了**。',
+      'real.ingestFolderBody': '把下面这句粘贴到 Claude Cowork 的对话框里就行。Claude 会读规则文件（AGENTS.md），把 raw 文件夹里的新食材（raw 文件夹里的文件）烹饪（ingest）好，在 wiki 里写成笔记。\n\n`读一下 {root}/AGENTS.md，然后 ingest raw 里的新食材`\n\n如果它问“按这个范围做吗？”，看一眼就继续。wiki 里出现新笔记时，我会发现的。',
       'real.ingestPrompt': '请读 {root}/AGENTS.md，然后 ingest raw 文件夹里的新食材。把结果笔记写进 wiki 文件夹，并更新 wiki/index.md 和 wiki/log.md。',
       'real.copyPrompt': '复制提示词',
       'real.waitFolder': '粘贴后等一等。wiki 里一出现新笔记，我马上告诉你。',
       'real.pasteTitle': '给 AI 的打包内容',
-      'real.pasteBody': '我把规则文件（AGENTS.md）+ 目录（index.md）+ {n} 份还没烹饪（ingest）的食材（raw 文件夹里的文件）打包成了一整段文字。\n\n**复制提示词** → 粘贴到你常用的 AI 对话 → 把 AI 的回答整个复制 → 回到这里。',
+      'real.pasteBody': '我把规则文件（AGENTS.md）+ 目录（index.md）+ 现有笔记 + {n} 份还没烹饪（ingest）的食材（raw 文件夹里的文件）打包成了一整段文字。\n\n{list}\n\n**复制提示词** → 粘贴到你常用的 AI 对话 → 把 AI 的回答整个复制 → 回到这里。',
       'real.pasteSay': 'AI 回答后，把它全部复制，粘贴到弹出的窗口里。',
       'real.noFresh': 'raw 文件夹里还没有待烹饪（ingest）的食材（raw 文件夹里的文件）。放一份进去再叫我。',
       'real.noBlocks': '回答里没有拆分笔记的标记，我先存成了一篇笔记。之后也可以让 AI 帮你拆开。',
       'real.rawAnswerName': '收到的回答 {stamp}',
       'real.skipped': '已跳过 {n} 个 wiki 之外的路径',
-      'real.pages': '篇',
+      'real.pages': '{n} 篇笔记',
       'real.applied': '已在 wiki 里放入 {n} 篇笔记。真正的烹饪（ingest）完成！',
       'real.copied': '已复制。请粘贴到 AI 对话中',
-      'real.copyFailed': '复制失败。请手动复制卡片内容',
+      'real.copyFailed': '复制失败。下面的文字已选中，请手动复制',
       'real.cardsTitle': '结业礼物 — 每天都能用的三句话',
       'real.cardsBody': '点按钮就会复制。粘贴到 AI 对话里就行。',
       'real.card1': '整理这周',
@@ -7203,18 +8959,128 @@ __defs["kit/i18n"] = function (module, exports, require) {
       'poke.0': '嗯？',
       'poke.1': '我在这儿。',
       'poke.2': '一起来吧。',
-      'demo.hello': '你好！我是你的维基室友猫。||是听说了维基才来的吧？',
-      'demo.ask': '第一次用 Obsidian 吗？',
-      'demo.yes': '对，第一次',
-      'demo.no': '用过一点',
-      'demo.first': '那我们从基础开始。',
-      'demo.notFirst': '好，那直接进维基。',
-      'demo.goFolder': '我去那边的 raw 文件夹看看。',
-      'demo.point': '这里就是 raw 文件夹',
-      'demo.noExplorer': '看不到文件列表，没法指给你看。请打开左侧面板。',
-      'demo.carry': '我把示例文章叼到 raw 里去。',
-      'demo.busy': '稍等，烹饪（ingest）中…',
-      'demo.done': '完成！测试通过。',
+      'task.title': '现在要做',
+      'task.again': '再看说明',
+      'task.hint': '提示',
+      'task.help': '帮我做',
+      'os.win': 'Windows 文件夹窗口',
+      'os.mac': '访达窗口',
+      'cmd.next': '下一句',
+      'cmd.prev': '上一句',
+      'cmd.review': '做复习测验',
+      'cmd.cook': '我的维基：烹饪（ingest）',
+      'cmd.ask': '我的维基：提问（query）',
+      'cmd.clean': '我的维基：清理（lint）',
+      'cmd.today': '我的维基：写今天的三行',
+      'map.againLabel': '正在重看',
+      'map.job': '正在进行',
+      'map.pause': '暂停',
+      'map.stopJob': '停止',
+      'map.min': '约 {min} 分钟',
+      'map.minLeft': '约剩 {min} 分钟',
+      'map.bookmark': '书签：{title}',
+      'map.toBookmark': '回到原处',
+      'map.fromStart': '从头听这一课',
+      'map.noNote': '找不到“{name}”笔记',
+      'map.row.done': '{title}，已完成。点击重看',
+      'map.row.cur': '{title}，进行中。点击继续',
+      'map.row.todo': '{title}。点击开始',
+      'map.row.locked': '{title}，未解锁',
+      'job.quiz': '复习测验',
+      'job.cook': '烹饪（ingest）',
+      'job.ask': '提问（query）',
+      'job.clean': '维基清理（lint）',
+      'quiz.title': '复习测验',
+      'quiz.due': '{n} 道快要忘记的题',
+      'quiz.go': '开始',
+      'quiz.none': '今天没有要复习的题',
+      'quiz.result': '{n} 道题里，你一次答对了 {ok} 道。',
+      'quiz.again': '这些课还有点模糊：{list}。在课程地图里点一下就能重看。',
+      'notes.pick': '选择要看笔记的课',
+      'notes.save': '把笔记存进仓库',
+      'notes.saved': '已保存为“{name}”笔记',
+      'notes.already': '已打开之前保存的“{name}”笔记',
+      'restart.lessonsOnlyDesc': '只重置进度和复习记录。已建的笔记保持原样，课程也不会用旧内容覆盖它们。',
+      'restart.wipeNotesDesc': '把整个练习文件夹“{root}”移到回收站，从头开始。你自己放进去的食材和笔记也会一起删除。',
+      'set.folderTaken': '已经有“{name}”文件夹，所以没有改名',
+      'set.languageKept': '猫说的语言已更改。“{root}”里的笔记仍沿用最初的语言。',
+      'set.aiMode': '我的维基使用的 AI',
+      'set.aiModeDesc': '烹饪、提问、清理用哪种方式：连接了文件夹的 Claude 应用，或复制粘贴',
+      'set.aiModeAsk': '第一次使用时询问',
+      'habit.cook': '现在就做',
+      'engine.welcomeBack': '你回来啦！“{title}”从刚才的地方接着来。',
+      'engine.already': '“{task}”已经做好了，直接往下走。',
+      'engine.recapTitle': '今天学到的：{title}',
+      'engine.nextBtn': '下一课：{title}（{min} 分钟）',
+      'engine.backTo': '回到：{title}',
+      'engine.finishOk': '好的',
+      'engine.paused': '课程已暂停。点猫图标就能继续',
+      'engine.error': '出了点问题，课程停下了。点猫图标可以继续。（{why}）',
+      'engine.declinedAsk': '还什么都没改。要再看一次要创建的内容吗？',
+      'engine.showAgain': '再看一次',
+      'engine.skipCanceled': '没有跳过',
+      'engine.undoAsk': '要撤销“{title}”里创建的内容吗？',
+      'engine.undoAskBody': '这一课创建的笔记会移到回收站，改过的笔记会恢复原样。这一课可以从头再听。',
+      'engine.undoYes': '撤销',
+      'engine.undoLater': '后面的课（{id}）在这些笔记上又写了内容。请先从 {id} 开始依次撤销。',
+      'replay.reading': '正在读 {name}…',
+      'replay.kept': '这一步的笔记维基里已经有了，所以保持原样，只是再演示了一遍。',
+      'replay.ingestDoneNew': '烹饪（ingest）完成！wiki 里新增了 {a} 篇笔记。',
+      'replay.queryDone': '看完了',
+      'preview.titleChange': '我会这样修改已有的笔记',
+      'preview.folder': '文件夹',
+      'preview.new': '新笔记',
+      'preview.change': '修改',
+      'preview.append': '追加',
+      'paste.isPrompt': '这是我给你的提示词。把它粘贴到 AI 对话里，再把 **AI 的回答**复制过来。',
+      'real.copySelf': '手动复制',
+      'real.pasteMore': '一次放不下，剩下的 {n} 份下次再烹饪。',
+      'real.rescueTitle': '卡在哪里了？',
+      'real.rescueBody': '1. Claude 找不到文件夹：看看 Cowork 里是否选中了“{vault}”文件夹。\n2. 停在询问权限：在 Claude 窗口里点允许。\n3. 句子丢了：我再复制一次。\n\n还是不行的话，可以改用复制粘贴。',
+      'real.copyAgain': '再复制一次',
+      'real.switchPaste': '改用复制粘贴',
+      'real.settled': 'AI 写好了：新笔记 {a} 篇，修改 {b} 篇。真正的烹饪（ingest）完成！',
+      'real.askPrompt': '请按 {root}/AGENTS.md 的规则，读 {root}/wiki 来回答。先看 wiki/index.md，再读相关笔记，并注明参考了哪些笔记。记录里没有的话，就直说没有。\n\n问题：{q}',
+      'hub.title': '我的维基',
+      'hub.raws': '食材',
+      'hub.notes': '笔记',
+      'hub.links': '链接',
+      'hub.fresh': '还有 {n} 份食材没烹饪（ingest）',
+      'hub.orphans': '孤立笔记 {n} 篇：{name}',
+      'hub.missing': '有链接但还没写的笔记 {n} 篇：{name}',
+      'hub.tidy': '都连接得很好',
+      'hub.noLines': '今天的三行还没写',
+      'hub.later': '结业后，可以直接在这里烹饪和提问',
+      'hub.today': '今天三行',
+      'hub.cook': '烹饪',
+      'hub.ask': '提问',
+      'hub.clean': '清理',
+      'hub.mode': '使用的 AI：{mode}',
+      'hub.noMode': '第一次使用时会问你用哪个 AI',
+      'hub.noNotes': 'wiki 里还没有笔记。先烹饪（ingest）吧。',
+      'hub.undo': '撤销上次操作',
+      'hub.undoAsk': '要撤销在“我的维基”里最后写入的内容吗？',
+      'hub.undoAskBody': '当时创建的笔记会移到回收站，改过的笔记恢复到之前的内容。之后的修改也会一并丢失。',
+      'hub.introTitle': '结业礼物：我的维基',
+      'hub.introBody': '右边的课程地图里打开了**我的维基**框。你的 AI 不能直接读仓库，所以需要的笔记由我来打包。\n\n1. **今天三行**：在 raw 文件夹里打开今天的笔记。\n2. **烹饪**：烹饪（ingest）新食材（raw 文件夹里的文件）。\n3. **提问**：把和问题相关的笔记一起打包。\n4. **清理**：找出矛盾的说法和缺少的笔记。',
+      'hub.askTitle': '向维基提问',
+      'hub.askHelp': '用平常的话写就行。我会把它做成给 AI 的提示词，让它根据维基回答。',
+      'hub.askPlaceholder': '例如：上个月为什么推迟了日程？',
+      'hub.askGo': '生成提问',
+      'hub.askFolderBody': '复制包含问题的句子，粘贴到 Claude Cowork 的对话框。喜欢这个回答的话，说一句“把这个回答保存到维基”就行。',
+      'hub.askFolderSay': '粘贴后读一读回答。别忘了打开注明的笔记核对一下。',
+      'hub.askPasteBody': '我把问题、规则和相关笔记打包好了。\n\n**复制提示词** → 粘贴到你常用的 AI 对话里，读一读回答。',
+      'hub.askKeep': '拿到回答了吗？值得以后再看的话，就存进维基吧。',
+      'hub.askSave': '保存回答',
+      'hub.askDone': '不用了',
+      'hub.askSaveHelp': '把 AI 的回答全部复制粘贴到这里。会保存到 wiki 里的回答文件夹（answers）。',
+      'hub.cleanTitle': '维基清理（lint）',
+      'hub.cleanFolderBody': '复制句子，粘贴到 Claude Cowork 的对话框。Claude 会先说发现了什么，你再让它只改你选的部分。',
+      'hub.cleanFolderSay': '粘贴后看看结果。改什么由你决定。',
+      'hub.cleanPasteBody': '我把规则、目录和现有笔记打包好了。\n\n**复制提示词** → 粘贴到你常用的 AI 对话 → 把 AI 的回答整个复制 → 回到这里。修改之前会先给你看改动的行。',
+      'hub.cleanHelp': '把 AI 的回答全部复制粘贴到这里。会先给你看哪些地方会改。',
+      'hub.cleanNothing': '回答里没有要修改的笔记，所以什么都没改。AI 用文字提到的内容，可以读一读。',
+      'hub.cleaned': '清理完成！改好了 {n} 篇笔记。',
     },
   };
 
@@ -7251,7 +9117,7 @@ __defs["kit/i18n"] = function (module, exports, require) {
 };
 
 __defs["plugin/kit-assets"] = function (module, exports, require) {
-module.exports = {"petBody":"\n    <div id=\"bubble\" class=\"bubble\" hidden>\n      <span class=\"title\"></span>\n      <span class=\"text\"></span>\n      <div class=\"figure\"></div>\n      <div class=\"choices\"></div>\n      <div class=\"nav\"><button class=\"prev\" type=\"button\"></button><button class=\"next\" type=\"button\"></button></div>\n    </div>\n    <div id=\"card\" class=\"card\" hidden>\n      <div class=\"card-title\"></div>\n      <div class=\"card-body\"></div>\n      <div class=\"figure\"></div>\n      <div class=\"card-buttons\"></div>\n      <span class=\"hint\"></span>\n    </div>\n    <div id=\"point\" class=\"point\" hidden></div>\n    <button id=\"replay\" class=\"replay\" type=\"button\" hidden></button>\n    <canvas id=\"pet\"></canvas>\n    <canvas id=\"field\"></canvas>","petCss":":root {\n  --ink: #3a2118;\n  --paper: #fffaf3;\n  --paper2: #f6eee2;\n  --accent: #d97757;\n  --accent2: #5b8a72;\n  --muted: #8b6f60;\n  --line: #e7d9c6;\n}\n\nhtml,\nbody {\n  margin: 0;\n  width: 100%;\n  height: 100%;\n  overflow: hidden;\n  background: transparent;\n  user-select: none;\n  font-family: 'Pretendard', 'Malgun Gothic', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;\n  cursor: default;\n}\n\n/* 고양이 자리(left·bottom)는 pet.js 가 정한다 */\n#pet {\n  position: absolute;\n  z-index: 2;\n  bottom: 0;\n  left: 0;\n  image-rendering: pixelated;\n  cursor: grab;\n}\nbody.dragging #pet {\n  cursor: grabbing;\n}\n\n#floor-shadow {\n  position: absolute;\n  z-index: 1;\n  image-rendering: pixelated;\n  pointer-events: none;\n}\n\n/* 화살표 · 종이 날리기를 그리는 화면 전체 캔버스. 마우스는 통과시킨다 */\n#field {\n  position: absolute;\n  z-index: 3;\n  left: 0;\n  top: 0;\n  width: 100%;\n  height: 100%;\n  pointer-events: none;\n}\n\n/* 입에 문 종이 · 날아가는 종이 */\n.paper {\n  position: absolute;\n  z-index: 3;\n  width: 18px;\n  height: 23px;\n  background: #fff;\n  border: 2px solid var(--ink);\n  border-radius: 2px;\n  box-shadow: 2px 2px 0 rgba(58, 33, 24, 0.25);\n  pointer-events: none;\n}\n.paper::before,\n.paper::after {\n  content: '';\n  position: absolute;\n  left: 3px;\n  right: 3px;\n  height: 2px;\n  background: #c9b8a8;\n}\n.paper::before {\n  top: 5px;\n}\n.paper::after {\n  top: 11px;\n}\n\n/* ---------- 말풍선 (학습 패널) ---------- */\n\n.bubble {\n  position: absolute;\n  z-index: 4;\n  left: 50%;\n  max-width: 480px;\n  min-width: 220px;\n  width: max-content;\n  box-sizing: border-box;\n  padding: 12px 14px 10px;\n  background: var(--paper);\n  color: var(--ink);\n  font-size: 15px;\n  line-height: 1.5;\n  word-break: keep-all;\n  overflow-wrap: anywhere;\n  border: 2.5px solid var(--ink);\n  border-radius: 10px;\n  box-shadow: 4px 4px 0 rgba(58, 33, 24, 0.22);\n  transform: translateX(-50%) scale(0.6);\n  transform-origin: 50% 100%;\n  opacity: 0;\n  transition: transform 0.18s steps(3), opacity 0.12s;\n  cursor: pointer;\n}\n.bubble.show {\n  transform: translateX(-50%) scale(1);\n  opacity: 1;\n}\n.bubble::before,\n.bubble::after {\n  content: '';\n  position: absolute;\n  left: calc(50% + var(--tail-x, 0px));\n  width: 0;\n  height: 0;\n  border: solid transparent;\n}\n.bubble::before {\n  bottom: -13px;\n  margin-left: -9px;\n  border-width: 11px 9px 0;\n  border-top-color: var(--ink);\n}\n.bubble::after {\n  bottom: -8px;\n  margin-left: -6px;\n  border-width: 7px 6px 0;\n  border-top-color: var(--paper);\n}\n.bubble.below {\n  transform-origin: 50% 0;\n}\n.bubble.below::before {\n  bottom: auto;\n  top: -13px;\n  border-width: 0 9px 11px;\n  border-top-color: transparent;\n  border-bottom-color: var(--ink);\n}\n.bubble.below::after {\n  bottom: auto;\n  top: -8px;\n  border-width: 0 6px 7px;\n  border-top-color: transparent;\n  border-bottom-color: var(--paper);\n}\n.bubble.cheer {\n  background: #fff4c7;\n  --paper: #fff4c7;\n}\n.bubble .title {\n  display: block;\n  font-weight: 800;\n  font-size: 13px;\n  letter-spacing: 0.02em;\n  color: var(--accent);\n  margin-bottom: 4px;\n}\n.bubble .title:empty {\n  display: none;\n}\n.bubble .text {\n  display: block;\n}\n.bubble .text b {\n  color: #1f1410;\n  background: linear-gradient(transparent 60%, #ffe2a8 60%);\n}\n.bubble .text code {\n  font-family: Consolas, 'D2Coding', monospace;\n  font-size: 13.5px;\n  background: var(--paper2);\n  padding: 1px 5px;\n  border-radius: 4px;\n}\n\n/* 고양이 질문의 고를 것 (두 개까지) */\n.bubble .choices {\n  display: flex;\n  gap: 8px;\n  margin-top: 10px;\n}\n.bubble .choices:empty {\n  display: none;\n}\n.bubble .choices button,\n.card-buttons button {\n  flex: 1 0 auto;\n  white-space: nowrap;\n  font: inherit;\n  font-size: 14px;\n  font-weight: 700;\n  padding: 6px 14px;\n  color: var(--ink);\n  background: var(--paper);\n  border: 2px solid var(--ink);\n  border-radius: 999px;\n  cursor: pointer;\n  box-shadow: 2px 2px 0 rgba(58, 33, 24, 0.25);\n}\n.bubble .choices button:hover,\n.card-buttons button:hover {\n  background: #ffe9c7;\n  transform: translateY(-1px);\n}\n.bubble .choices button:first-child,\n.card-buttons button.primary {\n  background: #ffe2a8;\n}\n\n/* 좌측 하단 \"← 이전\" · 우측 하단 \"다음 →\" */\n.bubble .nav {\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  margin-top: 6px;\n}\n.bubble .nav[hidden] {\n  display: none;\n}\n.bubble .nav button {\n  font: inherit;\n  font-size: 12px;\n  font-weight: 700;\n  color: var(--muted);\n  background: none;\n  border: 0;\n  padding: 2px 0;\n  cursor: pointer;\n}\n.bubble .nav button:hover {\n  color: var(--accent);\n  text-decoration: underline;\n}\n.bubble .nav button:empty {\n  visibility: hidden;\n}\n/* 지난 말을 다시 보는 중 */\n.bubble.past {\n  background: #f3ece2;\n  --paper: #f3ece2;\n}\n\n/* ---------- 카드 (긴 설명) ---------- */\n\n.card {\n  position: absolute;\n  z-index: 5;\n  left: 50%;\n  width: 480px;\n  max-width: calc(100% - 24px);\n  max-height: 78vh;\n  /* 창이 낮으면 본문만 스크롤하고 제목 · 버튼은 늘 보이게 */\n  display: flex;\n  flex-direction: column;\n  overflow: hidden;\n  box-sizing: border-box;\n  padding: 14px 16px 12px;\n  background: var(--paper);\n  color: var(--ink);\n  font-size: 15px;\n  line-height: 1.55;\n  word-break: keep-all;\n  border: 2.5px solid var(--ink);\n  border-radius: 12px;\n  box-shadow: 5px 5px 0 rgba(58, 33, 24, 0.22);\n  transform: translateX(-50%) scale(0.8);\n  opacity: 0;\n  transition: transform 0.18s steps(3), opacity 0.12s;\n}\n.card.show {\n  transform: translateX(-50%) scale(1);\n  opacity: 1;\n}\n.card-title {\n  font-weight: 800;\n  font-size: 16px;\n  margin-bottom: 8px;\n  padding-bottom: 6px;\n  border-bottom: 2px dashed var(--line);\n}\n.card[hidden] {\n  display: none;\n}\n.card-title,\n.card > .figure,\n.card-buttons,\n.card > .hint {\n  flex-shrink: 0;\n}\n.card-body {\n  min-height: 0;\n  overflow-y: auto;\n}\n.card-body p {\n  margin: 0 0 8px;\n}\n.card-body p:last-child {\n  margin-bottom: 0;\n}\n.card-body code,\n.figure code {\n  font-family: Consolas, 'D2Coding', monospace;\n  font-size: 13.5px;\n  background: var(--paper2);\n  padding: 1px 5px;\n  border-radius: 4px;\n}\n.card-body b {\n  background: linear-gradient(transparent 60%, #ffe2a8 60%);\n}\n.card-buttons {\n  display: flex;\n  gap: 8px;\n  justify-content: flex-end;\n  flex-wrap: wrap;\n  margin-top: 12px;\n}\n.card-buttons:empty {\n  display: none;\n}\n.card-buttons button {\n  flex: 0 0 auto;\n  border-radius: 8px;\n}\n.card .hint {\n  display: block;\n  text-align: right;\n  margin-top: 6px;\n  color: var(--muted);\n  font-size: 11px;\n}\n.card .hint:empty {\n  display: none;\n}\n\n/* ---------- 인포그래픽 ---------- */\n\n.figure {\n  margin: 8px 0 4px;\n  padding: 10px 12px;\n  background: var(--paper2);\n  border-radius: 8px;\n  font-size: 13px;\n  line-height: 1.4;\n  word-break: keep-all;\n  overflow-wrap: normal;\n}\n.figure:empty {\n  display: none;\n}\n.fig-row {\n  display: flex;\n  align-items: stretch;\n  justify-content: center;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n.fig-box {\n  flex: 1 1 auto;\n  min-width: fit-content;\n  max-width: 100%;\n  padding: 8px 8px 7px;\n  background: #fff;\n  border: 2px solid var(--ink);\n  border-radius: 8px;\n  text-align: center;\n}\n.fig-box .ico {\n  font-size: 22px;\n  line-height: 1;\n  display: block;\n  margin-bottom: 4px;\n}\n.fig-box .name {\n  display: block;\n  font-weight: 800;\n  white-space: nowrap;\n}\n.fig-box .sub {\n  display: block;\n  color: var(--muted);\n  font-size: 11.5px;\n  max-width: 11em;\n  margin: 0 auto;\n}\n.fig-box.ai {\n  border-color: var(--accent2);\n  background: #eef5f0;\n}\n.fig-box.me {\n  border-color: var(--accent);\n  background: #fff2ea;\n}\n.fig-arrow {\n  align-self: center;\n  font-size: 18px;\n  color: var(--muted);\n}\n.fig-note {\n  margin-top: 6px;\n  color: var(--muted);\n  font-size: 11.5px;\n  text-align: center;\n}\n/* 마크다운 입력 → 결과 */\n.fig-md {\n  display: grid;\n  grid-template-columns: 1fr 24px 1fr;\n  gap: 4px 6px;\n  align-items: center;\n}\n.fig-md code {\n  display: block;\n  padding: 3px 7px;\n  background: #fff;\n  border: 1.5px solid var(--line);\n  border-radius: 5px;\n}\n.fig-md .arrow {\n  text-align: center;\n  color: var(--muted);\n}\n.fig-md .out {\n  padding: 3px 7px;\n}\n.fig-md .out.h {\n  font-size: 18px;\n  font-weight: 800;\n}\n.fig-md .out.b b {\n  background: none;\n}\n.fig-md .out.li::before {\n  content: '• ';\n}\n/* 종이 두 장 + 실 */\n.fig-link {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  gap: 0;\n}\n.fig-link .sheet {\n  padding: 8px 10px;\n  background: #fff;\n  border: 2px solid var(--ink);\n  border-radius: 4px;\n  font-weight: 700;\n}\n.fig-link .thread {\n  width: 60px;\n  height: 2px;\n  background: repeating-linear-gradient(90deg, var(--accent) 0 6px, transparent 6px 10px);\n}\n/* 순환 */\n.fig-loop {\n  display: flex;\n  justify-content: center;\n  gap: 6px;\n  align-items: center;\n  flex-wrap: wrap;\n}\n.fig-loop .step {\n  white-space: nowrap;\n  padding: 5px 10px;\n  border-radius: 999px;\n  background: #fff;\n  border: 2px solid var(--ink);\n  font-weight: 700;\n}\n.fig-loop .step.ai {\n  border-color: var(--accent2);\n  background: #eef5f0;\n}\n\n/* ---------- 직전 말 다시 보기 ---------- */\n\n.replay {\n  position: absolute;\n  z-index: 6;\n  padding: 5px 10px;\n  font: inherit;\n  font-size: 12px;\n  font-weight: 700;\n  color: var(--ink);\n  background: var(--paper);\n  border: 2px solid var(--ink);\n  border-radius: 999px;\n  box-shadow: 2px 2px 0 rgba(58, 33, 24, 0.25);\n  cursor: pointer;\n  white-space: nowrap;\n}\n.replay:hover {\n  background: #ffe9c7;\n}\n\n/* ---------- 가리키기 표식 (라벨. 화살표와 과녁은 #field 에 그린다) ---------- */\n\n.point {\n  position: absolute;\n  z-index: 5;\n  padding: 3px 10px;\n  background: var(--accent);\n  color: #fff;\n  font-size: 13px;\n  font-weight: 700;\n  border-radius: 6px;\n  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);\n  white-space: nowrap;\n  pointer-events: none;\n}\n\n[hidden]:not(#lwt-a):not(#lwt-b) {\n  display: none;\n}\n\n/* iframe 안에만 더하는 스타일. 펫 무대는 투명하다 */\nhtml.lwt-pet,\nhtml.lwt-pet body {\n  background: transparent;\n}\n"};
+module.exports = {"petBody":"\n    <div id=\"bubble\" class=\"bubble\" hidden>\n      <span class=\"title\"></span>\n      <span class=\"text\"></span>\n      <div class=\"figure\"></div>\n      <div class=\"choices\"></div>\n      <div class=\"nav\"><button class=\"prev\" type=\"button\"></button><button class=\"next\" type=\"button\"></button></div>\n    </div>\n    <div id=\"card\" class=\"card\" hidden>\n      <div class=\"card-title\"></div>\n      <div class=\"card-body\"></div>\n      <div class=\"figure\"></div>\n      <div class=\"card-buttons\"></div>\n      <span class=\"hint\"></span>\n    </div>\n    <div id=\"task\" class=\"task\" role=\"status\" hidden>\n      <span class=\"task-label\"></span><span class=\"task-text\"></span><span class=\"task-count\"></span>\n      <div class=\"task-buttons\"><button class=\"task-again\" type=\"button\"></button><button class=\"task-hint\" type=\"button\"></button><button class=\"task-help\" type=\"button\"></button></div>\n    </div>\n    <div id=\"point\" class=\"point\" hidden></div>\n    <button id=\"replay\" class=\"replay\" type=\"button\" hidden></button>\n    <canvas id=\"pet\"></canvas>\n    <canvas id=\"field\"></canvas>","petCss":":root {\n  --ink: #3a2118;\n  --paper: #fffaf3;\n  --paper2: #f6eee2;\n  --accent: #d97757;\n  --accent2: #5b8a72;\n  --muted: #8b6f60;\n  --line: #e7d9c6;\n}\n\nhtml,\nbody {\n  margin: 0;\n  width: 100%;\n  height: 100%;\n  overflow: hidden;\n  background: transparent;\n  user-select: none;\n  font-family: 'Pretendard', 'Malgun Gothic', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;\n  cursor: default;\n}\n\n/* 고양이 자리(left·bottom)는 pet.js 가 정한다 */\n#pet {\n  position: absolute;\n  z-index: 2;\n  bottom: 0;\n  left: 0;\n  image-rendering: pixelated;\n  cursor: grab;\n}\nbody.dragging #pet {\n  cursor: grabbing;\n}\n\n#floor-shadow {\n  position: absolute;\n  z-index: 1;\n  image-rendering: pixelated;\n  pointer-events: none;\n}\n\n/* 화살표 · 종이 날리기를 그리는 화면 전체 캔버스. 마우스는 통과시킨다 */\n#field {\n  position: absolute;\n  z-index: 3;\n  left: 0;\n  top: 0;\n  width: 100%;\n  height: 100%;\n  pointer-events: none;\n}\n\n/* 입에 문 종이 · 날아가는 종이 */\n.paper {\n  position: absolute;\n  z-index: 3;\n  width: 18px;\n  height: 23px;\n  background: #fff;\n  border: 2px solid var(--ink);\n  border-radius: 2px;\n  box-shadow: 2px 2px 0 rgba(58, 33, 24, 0.25);\n  pointer-events: none;\n}\n.paper::before,\n.paper::after {\n  content: '';\n  position: absolute;\n  left: 3px;\n  right: 3px;\n  height: 2px;\n  background: #c9b8a8;\n}\n.paper::before {\n  top: 5px;\n}\n.paper::after {\n  top: 11px;\n}\n\n/* ---------- 말풍선 (학습 패널) ---------- */\n\n.bubble {\n  position: absolute;\n  z-index: 4;\n  left: 50%;\n  max-width: 480px;\n  min-width: 220px;\n  width: max-content;\n  box-sizing: border-box;\n  padding: 12px 14px 10px;\n  background: var(--paper);\n  color: var(--ink);\n  font-size: 15px;\n  line-height: 1.5;\n  word-break: keep-all;\n  overflow-wrap: anywhere;\n  border: 2.5px solid var(--ink);\n  border-radius: 10px;\n  box-shadow: 4px 4px 0 rgba(58, 33, 24, 0.22);\n  transform: translateX(-50%) scale(0.6);\n  transform-origin: 50% 100%;\n  opacity: 0;\n  transition: transform 0.18s steps(3), opacity 0.12s;\n  cursor: pointer;\n}\n.bubble.show {\n  transform: translateX(-50%) scale(1);\n  opacity: 1;\n}\n.bubble::before,\n.bubble::after {\n  content: '';\n  position: absolute;\n  left: calc(50% + var(--tail-x, 0px));\n  width: 0;\n  height: 0;\n  border: solid transparent;\n}\n.bubble::before {\n  bottom: -13px;\n  margin-left: -9px;\n  border-width: 11px 9px 0;\n  border-top-color: var(--ink);\n}\n.bubble::after {\n  bottom: -8px;\n  margin-left: -6px;\n  border-width: 7px 6px 0;\n  border-top-color: var(--paper);\n}\n.bubble.below {\n  transform-origin: 50% 0;\n}\n.bubble.below::before {\n  bottom: auto;\n  top: -13px;\n  border-width: 0 9px 11px;\n  border-top-color: transparent;\n  border-bottom-color: var(--ink);\n}\n.bubble.below::after {\n  bottom: auto;\n  top: -8px;\n  border-width: 0 6px 7px;\n  border-top-color: transparent;\n  border-bottom-color: var(--paper);\n}\n.bubble.cheer {\n  background: #fff4c7;\n  --paper: #fff4c7;\n}\n.bubble .title {\n  display: block;\n  font-weight: 800;\n  font-size: 13px;\n  letter-spacing: 0.02em;\n  color: var(--accent);\n  margin-bottom: 4px;\n}\n.bubble .title:empty {\n  display: none;\n}\n.bubble .text {\n  display: block;\n}\n.bubble .text b {\n  color: #1f1410;\n  background: linear-gradient(transparent 60%, #ffe2a8 60%);\n}\n.bubble .text code {\n  font-family: Consolas, 'D2Coding', monospace;\n  font-size: 13.5px;\n  background: var(--paper2);\n  padding: 1px 5px;\n  border-radius: 4px;\n}\n\n/* 고양이 질문의 고를 것 (두 개까지) */\n.bubble .choices {\n  display: flex;\n  gap: 8px;\n  margin-top: 10px;\n}\n.bubble .choices:empty {\n  display: none;\n}\n.bubble .choices button,\n.card-buttons button {\n  flex: 1 0 auto;\n  white-space: nowrap;\n  font: inherit;\n  font-size: 14px;\n  font-weight: 700;\n  padding: 6px 14px;\n  color: var(--ink);\n  background: var(--paper);\n  border: 2px solid var(--ink);\n  border-radius: 999px;\n  cursor: pointer;\n  box-shadow: 2px 2px 0 rgba(58, 33, 24, 0.25);\n}\n.bubble .choices button:hover,\n.card-buttons button:hover {\n  background: #ffe9c7;\n  transform: translateY(-1px);\n}\n.bubble .choices button:first-child,\n.card-buttons button.primary {\n  background: #ffe2a8;\n}\n\n/* 좌측 하단 \"← 이전\" · 우측 하단 \"다음 →\" */\n.bubble .nav {\n  display: flex;\n  justify-content: space-between;\n  align-items: center;\n  margin-top: 6px;\n}\n.bubble .nav[hidden] {\n  display: none;\n}\n.bubble .nav button {\n  font: inherit;\n  font-size: 12px;\n  font-weight: 700;\n  color: var(--muted);\n  background: none;\n  border: 0;\n  padding: 2px 0;\n  cursor: pointer;\n}\n.bubble .nav button:hover {\n  color: var(--accent);\n  text-decoration: underline;\n}\n.bubble .nav button:empty {\n  visibility: hidden;\n}\n/* 지난 말을 다시 보는 중 */\n.bubble.past {\n  background: #f3ece2;\n  --paper: #f3ece2;\n}\n\n/* ---------- 카드 (긴 설명) ---------- */\n\n.card {\n  position: absolute;\n  z-index: 5;\n  left: 50%;\n  width: 480px;\n  max-width: calc(100% - 24px);\n  max-height: 78vh;\n  /* 창이 낮으면 본문만 스크롤하고 제목 · 버튼은 늘 보이게 */\n  display: flex;\n  flex-direction: column;\n  overflow: hidden;\n  box-sizing: border-box;\n  padding: 14px 16px 12px;\n  background: var(--paper);\n  color: var(--ink);\n  font-size: 15px;\n  line-height: 1.55;\n  word-break: keep-all;\n  border: 2.5px solid var(--ink);\n  border-radius: 12px;\n  box-shadow: 5px 5px 0 rgba(58, 33, 24, 0.22);\n  transform: translateX(-50%) scale(0.8);\n  opacity: 0;\n  transition: transform 0.18s steps(3), opacity 0.12s;\n}\n.card.show {\n  transform: translateX(-50%) scale(1);\n  opacity: 1;\n}\n.card-title {\n  font-weight: 800;\n  font-size: 16px;\n  margin-bottom: 8px;\n  padding-bottom: 6px;\n  border-bottom: 2px dashed var(--line);\n}\n.card[hidden] {\n  display: none;\n}\n.card-title,\n.card > .figure,\n.card-buttons,\n.card > .hint {\n  flex-shrink: 0;\n}\n.card-body {\n  min-height: 0;\n  overflow-y: auto;\n}\n.card-body p {\n  margin: 0 0 8px;\n}\n.card-body p:last-child {\n  margin-bottom: 0;\n}\n.card-body code,\n.figure code {\n  font-family: Consolas, 'D2Coding', monospace;\n  font-size: 13.5px;\n  background: var(--paper2);\n  padding: 1px 5px;\n  border-radius: 4px;\n}\n.card-body b {\n  background: linear-gradient(transparent 60%, #ffe2a8 60%);\n}\n.card-buttons {\n  display: flex;\n  gap: 8px;\n  justify-content: flex-end;\n  flex-wrap: wrap;\n  margin-top: 12px;\n}\n.card-buttons:empty {\n  display: none;\n}\n.card-buttons button {\n  flex: 0 0 auto;\n  border-radius: 8px;\n}\n.card .hint {\n  display: block;\n  text-align: right;\n  margin-top: 6px;\n  color: var(--muted);\n  font-size: 11px;\n}\n.card .hint:empty {\n  display: none;\n}\n\n/* 카드 속 [[노트]] */\n.wl {\n  font: inherit;\n  font-weight: 700;\n  color: var(--accent2);\n  background: none;\n  border: 0;\n  padding: 0;\n  text-decoration: underline;\n  text-underline-offset: 3px;\n  cursor: pointer;\n}\n.wl:hover {\n  color: var(--accent);\n}\n\n/* ---------- 지금 할 일 ---------- */\n\n.task {\n  position: absolute;\n  z-index: 4;\n  left: 50%;\n  transform: translateX(-50%);\n  width: max-content;\n  max-width: 420px;\n  box-sizing: border-box;\n  padding: 8px 12px 6px;\n  background: var(--paper);\n  color: var(--ink);\n  font-size: 14px;\n  line-height: 1.4;\n  word-break: keep-all;\n  border: 2px solid var(--ink);\n  border-left: 7px solid var(--accent);\n  border-radius: 8px;\n  box-shadow: 3px 3px 0 rgba(58, 33, 24, 0.22);\n}\n.task-label {\n  display: block;\n  font-size: 12px;\n  font-weight: 800;\n  color: #b4532f;\n}\n.task-text {\n  font-weight: 700;\n}\n.task-count {\n  margin-left: 8px;\n  padding: 1px 8px;\n  border-radius: 999px;\n  background: #ffe2a8;\n  font-size: 12.5px;\n  font-weight: 800;\n  font-variant-numeric: tabular-nums;\n}\n.task-buttons {\n  display: flex;\n  gap: 4px 14px;\n  flex-wrap: wrap;\n  margin-top: 4px;\n}\n.task-buttons button {\n  font: inherit;\n  font-size: 12.5px;\n  font-weight: 700;\n  color: #6f5446;\n  background: none;\n  border: 0;\n  padding: 3px 0;\n  text-decoration: underline;\n  text-underline-offset: 3px;\n  cursor: pointer;\n}\n.task-buttons button:hover {\n  color: #b4532f;\n}\n\n/* 글쇠로 옮겨 다닐 때 */\nbutton:focus-visible {\n  outline: 2px solid var(--accent);\n  outline-offset: 2px;\n}\n\n/* ---------- 인포그래픽 ---------- */\n\n.figure {\n  margin: 8px 0 4px;\n  padding: 10px 12px;\n  background: var(--paper2);\n  border-radius: 8px;\n  font-size: 13px;\n  line-height: 1.4;\n  word-break: keep-all;\n  overflow-wrap: normal;\n}\n.figure:empty {\n  display: none;\n}\n.fig-row {\n  display: flex;\n  align-items: stretch;\n  justify-content: center;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n.fig-box {\n  flex: 1 1 auto;\n  min-width: fit-content;\n  max-width: 100%;\n  padding: 8px 8px 7px;\n  background: #fff;\n  border: 2px solid var(--ink);\n  border-radius: 8px;\n  text-align: center;\n}\n.fig-box .ico {\n  font-size: 22px;\n  line-height: 1;\n  display: block;\n  margin-bottom: 4px;\n}\n.fig-box .name {\n  display: block;\n  font-weight: 800;\n  white-space: nowrap;\n}\n.fig-box .sub {\n  display: block;\n  color: var(--muted);\n  font-size: 11.5px;\n  max-width: 11em;\n  margin: 0 auto;\n}\n.fig-box.ai {\n  border-color: var(--accent2);\n  background: #eef5f0;\n}\n.fig-box.me {\n  border-color: var(--accent);\n  background: #fff2ea;\n}\n.fig-arrow {\n  align-self: center;\n  font-size: 18px;\n  color: var(--muted);\n}\n.fig-note {\n  margin-top: 6px;\n  color: var(--muted);\n  font-size: 11.5px;\n  text-align: center;\n}\n/* 마크다운 입력 → 결과 */\n.fig-md {\n  display: grid;\n  grid-template-columns: 1fr 24px 1fr;\n  gap: 4px 6px;\n  align-items: center;\n}\n.fig-md code {\n  display: block;\n  padding: 3px 7px;\n  background: #fff;\n  border: 1.5px solid var(--line);\n  border-radius: 5px;\n}\n.fig-md .arrow {\n  text-align: center;\n  color: var(--muted);\n}\n.fig-md .out {\n  padding: 3px 7px;\n}\n.fig-md .out.h {\n  font-size: 18px;\n  font-weight: 800;\n}\n.fig-md .out.b b {\n  background: none;\n}\n.fig-md .out.li::before {\n  content: '• ';\n}\n/* 종이 두 장 + 실 */\n.fig-link {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  gap: 0;\n}\n.fig-link .sheet {\n  padding: 8px 10px;\n  background: #fff;\n  border: 2px solid var(--ink);\n  border-radius: 4px;\n  font-weight: 700;\n}\n.fig-link .thread {\n  width: 60px;\n  height: 2px;\n  background: repeating-linear-gradient(90deg, var(--accent) 0 6px, transparent 6px 10px);\n}\n/* 순환 */\n.fig-loop {\n  display: flex;\n  justify-content: center;\n  gap: 6px;\n  align-items: center;\n  flex-wrap: wrap;\n}\n.fig-loop .step {\n  white-space: nowrap;\n  padding: 5px 10px;\n  border-radius: 999px;\n  background: #fff;\n  border: 2px solid var(--ink);\n  font-weight: 700;\n}\n.fig-loop .step.ai {\n  border-color: var(--accent2);\n  background: #eef5f0;\n}\n\n/* ---------- 직전 말 다시 보기 ---------- */\n\n.replay {\n  position: absolute;\n  z-index: 6;\n  padding: 5px 10px;\n  font: inherit;\n  font-size: 12px;\n  font-weight: 700;\n  color: var(--ink);\n  background: var(--paper);\n  border: 2px solid var(--ink);\n  border-radius: 999px;\n  box-shadow: 2px 2px 0 rgba(58, 33, 24, 0.25);\n  cursor: pointer;\n  white-space: nowrap;\n}\n.replay:hover {\n  background: #ffe9c7;\n}\n\n/* ---------- 가리키기 표식 (라벨. 화살표와 과녁은 #field 에 그린다) ---------- */\n\n.point {\n  position: absolute;\n  z-index: 5;\n  padding: 3px 10px;\n  background: var(--accent);\n  color: #fff;\n  font-size: 13px;\n  font-weight: 700;\n  border-radius: 6px;\n  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);\n  white-space: nowrap;\n  pointer-events: none;\n}\n\n[hidden]:not(#lwt-a):not(#lwt-b) {\n  display: none;\n}\n\n/* iframe 안에만 더하는 스타일. 펫 무대는 투명하다 */\nhtml.lwt-pet,\nhtml.lwt-pet body {\n  background: transparent;\n}\n"};
 module.exports.run = function run(window, document, pet) {
   var module, exports, require;
   var globalThis = window, self = window;
@@ -7291,7 +9157,6 @@ module.exports.run = function run(window, document, pet) {
       'cmd.map': '진행 지도 열기',
       'cmd.resetPosition': '고양이 자리 초기화',
       'cmd.togglePet': '고양이 보이기 · 숨기기',
-      'cmd.demo': '데모: 고양이 시험',
       'menu.size.small': '작게',
       'menu.size.normal': '보통',
       'menu.size.large': '크게',
@@ -7305,9 +9170,6 @@ module.exports.run = function run(window, document, pet) {
       'map.allDoneSub': '이제 매일 세 줄, 주 1회 ingest. 고양이가 가끔 챙길게요.',
       'map.notStarted': '아직 시작 전',
       'map.notStartedSub': '옵시디언 사용법 기초(약 30분) → LLM Wiki 만들기(약 50분)',
-      'map.stepOf': '{n} / {total} 단계 · 약 {min}분',
-      'map.running': '수업 중…',
-      'map.replay': '처음부터 다시',
       'map.start': '시작하기',
       'map.courseA': '옵시디언 사용법 기초',
       'map.courseB': 'LLM Wiki 만들기',
@@ -7320,7 +9182,6 @@ module.exports.run = function run(window, document, pet) {
       'notes.empty': '고양이가 설명하는 동안 핵심만 여기에 기록해 둘게.',
       'notes.none': 'A1 부터 고양이가 설명하는 핵심을 여기에 기록해 줄게.',
       'restart.title': '수업을 처음부터',
-      'restart.body': '수업 진행만 처음으로 돌릴까요, 아니면 연습 폴더 "{root}"에 만든 노트까지 전부 지울까요? 지우는 건 휴지통으로 가요.',
       'restart.lessonsOnly': '수업만 처음부터',
       'restart.wipeNotes': '노트까지 초기화',
       'restart.wiped': '연습 폴더의 {n}개를 휴지통으로 보냈어요',
@@ -7333,7 +9194,7 @@ module.exports.run = function run(window, document, pet) {
       'set.sound': '효과음',
       'set.soundDesc': '말풍선 · 축하 소리',
       'set.practiceFolder': '연습 폴더 이름',
-      'set.practiceFolderDesc': '수업이 파일을 만드는 유일한 폴더. 비우면 기본 이름',
+      'set.practiceFolderDesc': '수업이 파일을 만드는 유일한 폴더. 이름을 바꾸면 이미 만든 폴더도 같이 바뀌어요. 비우면 기본 이름',
       'set.habitCoach': '수료 후 습관 챙기기',
       'set.habitCoachDesc': '코스를 마친 뒤, ingest 요일과 저녁에 세 줄을 챙겨요 (하루 2번까지)',
       'set.ingestDay': 'ingest 요일',
@@ -7360,14 +9221,13 @@ module.exports.run = function run(window, document, pet) {
       'engine.later': '나중에',
       'engine.laterOk': '알았어. 준비되면 맨 왼쪽 아이콘 줄의 고양이 아이콘을 눌러 줘. 거기서부터 이어서 할게.',
       'engine.allDone': '수업은 여기까지야! 이제 매일 기록하고, 일주일에 한 번 요리(ingest)만 하면 돼.',
-      'engine.declined': '알았어, 안 만들게. 준비되면 맨 왼쪽 아이콘 줄의 고양이 아이콘을 눌러 줘.',
       'engine.answerWas': '답은 "{a}" 였어.',
       'engine.undone': '되돌렸어 ({n}개).',
       'engine.nothingToUndo': '되돌릴 게 없어.',
       'replay.writing': '{name} 쓰는 중…',
-      'replay.ingestDone': '요리(ingest) 끝! wiki 에 노트 {n}개를 썼어.',
+      'replay.ingestDone': '요리(ingest) 끝! 새 노트 {a}개가 생기고, 있던 노트 {b}개가 바뀌었어.',
       'replay.queryTitle': '뭘 물어볼까?',
-      'replay.queryIntro': '질문을 하나 누르면 AI 가 위키를 읽고 출처를 달아 답해. 다른 질문도 눌러 보고, 다 봤으면 "넘어가기".',
+      'replay.queryIntro': '질문을 하나 누르면 AI 가 위키를 읽고 출처를 달아 답해. 다른 질문도 눌러 보고, 다 봤으면 맨 아래 버튼을 눌러 줘.',
       'replay.sources': '출처',
       'replay.save': '위키에 저장',
       'replay.close': '닫기',
@@ -7390,21 +9250,21 @@ module.exports.run = function run(window, document, pet) {
       'real.checkPrompt': '지금 작업 폴더에 뭐가 있는지 알려줘',
       'real.checkSay': '클로드 창에 붙여넣어 봐. raw 랑 wiki 를 말하면 연결된 거야.',
       'real.ingestFolderTitle': '실제 요리(ingest) 한 번',
-      'real.ingestFolderBody': '클로드 코워크 대화창에 아래 문장을 붙여넣으면 돼. 클로드가 규칙 파일(AGENTS.md)을 읽고 raw 폴더의 새 재료(raw 폴더 속 파일)를 요리(ingest)해서 wiki 에 노트를 쓸 거야.\n\n`{root}/AGENTS.md 를 읽고 raw 의 새 재료를 ingest 해 줘`\n\n"이 범위로 할까요?" 하고 물으면 훑어보고 진행. wiki 에 새 노트가 생기면 고양이가 알아차릴게.\n\n붙여넣었으면 **다 했어**를 눌러 줘.',
+      'real.ingestFolderBody': '클로드 코워크 대화창에 아래 문장을 붙여넣으면 돼. 클로드가 규칙 파일(AGENTS.md)을 읽고 raw 폴더의 새 재료(raw 폴더 속 파일)를 요리(ingest)해서 wiki 에 노트를 쓸 거야.\n\n`{root}/AGENTS.md 를 읽고 raw 의 새 재료를 ingest 해 줘`\n\n"이 범위로 할까요?" 하고 물으면 훑어보고 진행. wiki 에 새 노트가 생기면 고양이가 알아차릴게.',
       'real.ingestPrompt': '{root}/AGENTS.md 를 읽고 raw 폴더의 새 재료를 ingest 해 줘. 결과 노트는 wiki 폴더에 써 주고, wiki/index.md 와 wiki/log.md 도 갱신해 줘.',
       'real.copyPrompt': '프롬프트 복사',
       'real.waitFolder': '붙여넣고 기다려 봐. wiki 에 새 노트가 생기면 바로 알려 줄게.',
       'real.pasteTitle': 'AI 에게 줄 묶음',
-      'real.pasteBody': '규칙 파일(AGENTS.md) + 목차(index.md) + 아직 요리(ingest) 안 한 재료(raw 폴더 속 파일) {n}개를 글 한 덩어리로 묶었어.\n\n**프롬프트 복사** → 평소 쓰는 AI 채팅에 붙여넣기 → AI 의 답을 통째로 복사 → 다시 여기로.',
+      'real.pasteBody': '규칙 파일(AGENTS.md) + 목차(index.md) + 지금 있는 노트 + 아직 요리(ingest) 안 한 재료(raw 폴더 속 파일) {n}개를 글 한 덩어리로 묶었어.\n\n{list}\n\n**프롬프트 복사** → 평소 쓰는 AI 채팅에 붙여넣기 → AI 의 답을 통째로 복사 → 다시 여기로.',
       'real.pasteSay': 'AI 답이 오면 전부 복사해서, 뜨는 창에 붙여넣어 줘.',
       'real.noFresh': 'raw 폴더에 아직 요리(ingest) 안 한 재료(raw 폴더 속 파일)가 없어. 하나 넣고 다시 불러 줘.',
       'real.noBlocks': '답에 노트를 나누는 표시가 없어서 노트 하나로 받아 뒀어. 나중에 AI 에게 나눠 달라고 해도 돼.',
       'real.rawAnswerName': '받은 답 {stamp}',
       'real.skipped': 'wiki 밖 경로 {n}개는 건너뛰었어요',
-      'real.pages': '개',
+      'real.pages': '노트 {n}개',
       'real.applied': 'wiki 에 노트 {n}개를 넣었어. 실제 요리(ingest) 끝!',
       'real.copied': '복사했어요. AI 채팅에 붙여넣으세요',
-      'real.copyFailed': '복사가 안 됐어요. 카드 내용을 직접 복사해 주세요',
+      'real.copyFailed': '복사가 안 됐어요. 아래 글을 골라 두었으니 직접 복사해 주세요',
       'real.cardsTitle': '수료 선물 — 매일 쓸 문장 3개',
       'real.cardsBody': '버튼을 누르면 복사돼. AI 채팅에 붙여넣기만 하면 돼.',
       'real.card1': '이번 주 정리',
@@ -7425,18 +9285,128 @@ module.exports.run = function run(window, document, pet) {
       'poke.0': '응?',
       'poke.1': '나 여기 있어.',
       'poke.2': '같이 하자.',
-      'demo.hello': '안녕! 나는 위키 룸메이트 고양이야.||위키 보고 왔지?',
-      'demo.ask': '옵시디언은 처음이야?',
-      'demo.yes': '응, 처음',
-      'demo.no': '좀 써 봤어',
-      'demo.first': '그럼 기초부터 같이 가자.',
-      'demo.notFirst': '좋아, 그럼 바로 위키로.',
-      'demo.goFolder': '저기 raw 폴더로 가 볼게.',
-      'demo.point': '여기가 raw 폴더야',
-      'demo.noExplorer': '파일 탐색기가 안 보여서 못 가리키겠어. 왼쪽 패널을 열어 줘.',
-      'demo.carry': '샘플 글을 물고 raw 로 옮겨 볼게.',
-      'demo.busy': '잠깐, 요리(ingest) 중…',
-      'demo.done': '끝! 시험 통과.',
+      'task.title': '지금 할 일',
+      'task.again': '설명 다시 보기',
+      'task.hint': '힌트',
+      'task.help': '대신 해 줘',
+      'os.win': '윈도우 폴더 창',
+      'os.mac': 'Finder 창',
+      'cmd.next': '다음 말풍선',
+      'cmd.prev': '이전 말풍선',
+      'cmd.review': '복습 퀴즈 풀기',
+      'cmd.cook': '내 위키: 요리(ingest)하기',
+      'cmd.ask': '내 위키: 물어보기(query)',
+      'cmd.clean': '내 위키: 청소(lint)하기',
+      'cmd.today': '내 위키: 오늘 세 줄 쓰기',
+      'map.againLabel': '다시 보는 레슨',
+      'map.job': '지금 하는 일',
+      'map.pause': '잠깐 멈추기',
+      'map.stopJob': '그만두기',
+      'map.min': '약 {min}분',
+      'map.minLeft': '약 {min}분 남음',
+      'map.bookmark': '책갈피: {title}',
+      'map.toBookmark': '하던 자리로',
+      'map.fromStart': '이 레슨 처음부터',
+      'map.noNote': '"{name}" 노트를 못 찾았어요',
+      'map.row.done': '{title}, 마침. 누르면 다시 보기',
+      'map.row.cur': '{title}, 하는 중. 누르면 이어 하기',
+      'map.row.todo': '{title}, 누르면 시작',
+      'map.row.locked': '{title}, 잠김',
+      'job.quiz': '복습 퀴즈',
+      'job.cook': '요리(ingest)',
+      'job.ask': '물어보기(query)',
+      'job.clean': '위키 청소(lint)',
+      'quiz.title': '복습 퀴즈',
+      'quiz.due': '잊을 때쯤 된 문제 {n}개',
+      'quiz.go': '풀기',
+      'quiz.none': '오늘 복습할 문제가 없어요',
+      'quiz.result': '{n}개 중 {ok}개를 한 번에 맞혔어.',
+      'quiz.again': '헷갈린 레슨은 이거야: {list}. 진행 지도에서 누르면 다시 볼 수 있어.',
+      'notes.pick': '필기를 볼 레슨',
+      'notes.save': '필기를 노트로 저장',
+      'notes.saved': '"{name}" 노트로 저장했어요',
+      'notes.already': '이미 저장한 "{name}" 노트를 열었어요',
+      'restart.lessonsOnlyDesc': '진행과 복습 기록만 처음으로 돌려요. 만든 노트는 그대로 두고, 수업이 그 노트를 옛 내용으로 덮지 않아요.',
+      'restart.wipeNotesDesc': '연습 폴더 "{root}"를 통째로 휴지통에 보내고 처음부터 시작해요. 직접 넣은 재료와 노트도 같이 지워져요.',
+      'set.folderTaken': '"{name}" 폴더가 이미 있어서 이름을 바꾸지 않았어요',
+      'set.languageKept': '고양이 말이 바뀌었어요. "{root}"에 이미 만든 노트는 처음 언어 그대로 써요.',
+      'set.aiMode': '내 위키에 쓸 AI',
+      'set.aiModeDesc': '요리 · 물어보기 · 청소를 어떤 방식으로 할지. 폴더를 연결한 클로드 앱, 또는 복사 · 붙여넣기',
+      'set.aiModeAsk': '처음 쓸 때 묻기',
+      'habit.cook': '지금 하자',
+      'engine.welcomeBack': '다시 왔네! "{title}" 하던 데부터 이어서 할게.',
+      'engine.already': '"{task}"는 이미 해 뒀네. 바로 넘어갈게.',
+      'engine.recapTitle': '오늘 배운 것: {title}',
+      'engine.nextBtn': '다음: {title} ({min}분)',
+      'engine.backTo': '하던 레슨으로: {title}',
+      'engine.finishOk': '좋아',
+      'engine.paused': '수업을 멈췄어요. 고양이 아이콘을 누르면 이어서 해요',
+      'engine.error': '문제가 생겨서 멈췄어요. 고양이 아이콘을 누르면 이어서 해요. ({why})',
+      'engine.declinedAsk': '아직 아무것도 안 바꿨어. 만들 것을 다시 볼래?',
+      'engine.showAgain': '다시 볼래',
+      'engine.skipCanceled': '건너뛰지 않았어요',
+      'engine.undoAsk': '"{title}"에서 만든 것을 되돌릴까요?',
+      'engine.undoAskBody': '이 레슨이 만든 노트는 휴지통으로 가고, 고친 노트는 전 내용으로 돌아가요. 레슨은 처음부터 다시 들을 수 있어요.',
+      'engine.undoYes': '되돌리기',
+      'engine.undoLater': '뒤 레슨({id})이 이 노트들 위에 더 썼어요. {id} 부터 차례로 되돌려 주세요.',
+      'replay.reading': '{name} 읽는 중…',
+      'replay.kept': '이 단계의 노트는 이미 위키에 있어서 그대로 뒀어. 어떻게 하는지만 다시 보여 준 거야.',
+      'replay.ingestDoneNew': '요리(ingest) 끝! wiki 에 새 노트 {a}개가 생겼어.',
+      'replay.queryDone': '다 봤어',
+      'preview.titleChange': '있던 노트를 이렇게 고칠게',
+      'preview.folder': '폴더',
+      'preview.new': '새 노트',
+      'preview.change': '고침',
+      'preview.append': '덧붙임',
+      'paste.isPrompt': '이건 내가 준 프롬프트야. AI 채팅에 붙여넣고, **AI 가 한 답**을 복사해서 가져와 줘.',
+      'real.copySelf': '직접 복사하기',
+      'real.pasteMore': '한 번에 다 넣기엔 길어서 나머지 {n}개는 다음 요리 때 할게.',
+      'real.rescueTitle': '어디서 막혔어?',
+      'real.rescueBody': '1. 클로드가 폴더를 못 찾으면: 코워크에서 "{vault}" 폴더가 골라져 있는지 봐.\n2. 허용할지 묻고 멈춰 있으면: 클로드 창에서 허용을 눌러.\n3. 문장을 잃어버렸으면: 다시 복사해 줄게.\n\n그래도 안 되면 복사 · 붙여넣기로 바꿔서 할 수 있어.',
+      'real.copyAgain': '문장 다시 복사',
+      'real.switchPaste': '복사 · 붙여넣기로 바꾸기',
+      'real.settled': 'AI 가 다 썼어. 새 노트 {a}개, 고친 노트 {b}개. 실제 요리(ingest) 끝!',
+      'real.askPrompt': '{root}/AGENTS.md 의 규칙대로, {root}/wiki 를 읽고 답해 줘. 먼저 wiki/index.md 를 보고 관련 노트를 읽은 다음, 어느 노트를 보고 답했는지 출처를 달아 줘. 기록에 없으면 없다고 말해 줘.\n\n질문: {q}',
+      'hub.title': '내 위키',
+      'hub.raws': '재료',
+      'hub.notes': '노트',
+      'hub.links': '연결고리',
+      'hub.fresh': '아직 요리(ingest) 안 한 재료 {n}개',
+      'hub.orphans': '고아 노트 {n}개: {name}',
+      'hub.missing': '이름만 있고 아직 없는 노트 {n}개: {name}',
+      'hub.tidy': '잘 이어져 있어요',
+      'hub.noLines': '오늘 세 줄은 아직이에요',
+      'hub.later': '수료하면 여기서 바로 요리하고 물어볼 수 있어요',
+      'hub.today': '오늘 세 줄',
+      'hub.cook': '요리하기',
+      'hub.ask': '물어보기',
+      'hub.clean': '청소하기',
+      'hub.mode': '쓰는 AI: {mode}',
+      'hub.noMode': '쓸 AI 는 처음에 한 번 물어볼게요',
+      'hub.noNotes': 'wiki 에 아직 노트가 없어. 요리(ingest)부터 하자.',
+      'hub.undo': '마지막 작업 되돌리기',
+      'hub.undoAsk': '"내 위키"에서 마지막으로 쓴 것을 되돌릴까요?',
+      'hub.undoAskBody': '그때 만든 노트는 휴지통으로 가고, 고친 노트는 그 전 내용으로 돌아가요. 그 뒤에 고친 내용도 함께 사라져요.',
+      'hub.introTitle': '수료 선물: 내 위키 칸',
+      'hub.introBody': '오른쪽 진행 지도에 **내 위키** 칸이 열렸어. 네 AI 는 볼트를 직접 못 읽으니까, 필요한 노트까지 내가 묶어 줄게.\n\n1. **오늘 세 줄**: raw 폴더에 오늘 노트를 열어 줘.\n2. **요리하기**: 새 재료(raw 폴더 속 파일)를 요리(ingest)해.\n3. **물어보기**: 질문과 관련 있는 노트를 같이 묶어 줘.\n4. **청소하기**: 어긋난 말과 빠진 노트를 찾아.',
+      'hub.askTitle': '위키에 물어보기',
+      'hub.askHelp': '평소 말로 적으면 돼요. 위키의 관련 노트를 묶어서 AI 에게 줄 글을 만들어 드려요.',
+      'hub.askPlaceholder': '예: 지난달에 일정을 왜 미뤘지?',
+      'hub.askGo': '질문 만들기',
+      'hub.askFolderBody': '질문을 담은 문장을 복사해서 클로드 코워크 대화창에 붙여넣어 줘. 답이 마음에 들면 "이 답을 위키에 저장해 줘"라고 하면 돼.',
+      'hub.askFolderSay': '붙여넣고 답을 읽어 봐. 출처로 적힌 노트를 열어서 맞는지 확인하는 것도 잊지 마.',
+      'hub.askPasteBody': '질문과 규칙, 관련 있는 노트를 한 덩어리로 묶었어.\n\n**프롬프트 복사** → 평소 쓰는 AI 채팅에 붙여넣고 답을 읽어 봐.',
+      'hub.askKeep': '답을 받았어? 다시 꺼내 볼 만하면 위키에 저장해 두자.',
+      'hub.askSave': '답 저장하기',
+      'hub.askDone': '됐어',
+      'hub.askSaveHelp': 'AI 의 답을 전부 복사해서 붙여넣으세요. wiki 안 답변 폴더(answers)에 저장해요.',
+      'hub.cleanTitle': '위키 청소(lint)',
+      'hub.cleanFolderBody': '문장을 복사해서 클로드 코워크 대화창에 붙여넣어 줘. 클로드가 찾은 것을 먼저 말해 주면, 고칠 것만 골라서 고쳐 달라고 하면 돼.',
+      'hub.cleanFolderSay': '붙여넣고 결과를 읽어 봐. 무엇을 고칠지는 네가 정하는 거야.',
+      'hub.cleanPasteBody': '규칙과 목차, 지금 있는 노트를 한 덩어리로 묶었어.\n\n**프롬프트 복사** → 평소 쓰는 AI 채팅에 붙여넣기 → AI 의 답을 통째로 복사 → 다시 여기로. 고치기 전에 바뀌는 줄을 보여 줄게.',
+      'hub.cleanHelp': 'AI 의 답을 전부 복사해서 붙여넣으세요. 무엇이 바뀌는지 먼저 보여 드려요.',
+      'hub.cleanNothing': '답에 고칠 노트가 없어서 아무것도 안 바꿨어. AI 가 말로 알려 준 게 있으면 읽어 봐.',
+      'hub.cleaned': '청소 끝! 노트 {n}개를 고쳤어.',
     },
     en: {
       'pet.clickNext': 'Click to continue →',
@@ -7453,7 +9423,6 @@ module.exports.run = function run(window, document, pet) {
       'cmd.map': 'Open the progress map',
       'cmd.resetPosition': 'Reset cat position',
       'cmd.togglePet': 'Show / hide the cat',
-      'cmd.demo': 'Demo: cat test',
       'menu.size.small': 'Small',
       'menu.size.normal': 'Normal',
       'menu.size.large': 'Large',
@@ -7467,9 +9436,6 @@ module.exports.run = function run(window, document, pet) {
       'map.allDoneSub': 'From now on: three lines a day, one ingest a week. The cat will check in now and then.',
       'map.notStarted': 'Not started yet',
       'map.notStartedSub': 'Obsidian Basics (about 30 min) → Build an LLM Wiki (about 50 min)',
-      'map.stepOf': 'Step {n} / {total} · about {min} min',
-      'map.running': 'In a lesson…',
-      'map.replay': 'Start over',
       'map.start': 'Start',
       'map.courseA': 'Obsidian Basics',
       'map.courseB': 'Build an LLM Wiki',
@@ -7482,7 +9448,6 @@ module.exports.run = function run(window, document, pet) {
       'notes.empty': 'While the cat explains, I\'ll write down just the key points here.',
       'notes.none': 'Starting with A1, I\'ll write down the key points the cat explains here.',
       'restart.title': 'Restart from the beginning',
-      'restart.body': 'Reset only the lesson progress, or also delete every note made in the practice folder "{root}"? Deleted notes go to the trash.',
       'restart.lessonsOnly': 'Reset lessons only',
       'restart.wipeNotes': 'Reset notes too',
       'restart.wiped': 'Moved {n} item(s) from the practice folder to the trash',
@@ -7495,7 +9460,7 @@ module.exports.run = function run(window, document, pet) {
       'set.sound': 'Sound effects',
       'set.soundDesc': 'Speech bubble and celebration sounds',
       'set.practiceFolder': 'Practice folder name',
-      'set.practiceFolderDesc': 'The only folder the lessons create files in. Leave empty for the default name',
+      'set.practiceFolderDesc': 'The only folder the lessons create files in. Renaming it here renames the existing folder too. Leave empty for the default name',
       'set.habitCoach': 'Habit reminders after graduation',
       'set.habitCoachDesc': 'After the course, reminds you on ingest day and about three lines in the evening (at most twice a day)',
       'set.ingestDay': 'Ingest day',
@@ -7522,14 +9487,13 @@ module.exports.run = function run(window, document, pet) {
       'engine.later': 'Later',
       'engine.laterOk': 'Got it. When you\'re ready, click the cat icon in the ribbon on the far left. We\'ll pick up from there.',
       'engine.allDone': 'That\'s the end of class! From here, just write things down every day and cook (ingest) once a week.',
-      'engine.declined': 'Okay, I won\'t create it. When you\'re ready, click the cat icon in the ribbon on the far left.',
       'engine.answerWas': 'The answer was "{a}".',
       'engine.undone': 'Undone ({n} item(s)).',
       'engine.nothingToUndo': 'Nothing to undo.',
       'replay.writing': 'Writing {name}…',
-      'replay.ingestDone': 'Cooking (ingest) done! I wrote {n} note(s) in wiki.',
+      'replay.ingestDone': 'Cooking (ingest) done! {a} new note(s), and {b} existing note(s) changed.',
       'replay.queryTitle': 'What should we ask?',
-      'replay.queryIntro': 'Click a question and the AI reads the wiki and answers with sources. Try the other questions too, and when you\'re done, click "Move on".',
+      'replay.queryIntro': 'Click a question and the AI reads the wiki and answers with sources. Try the other questions too, and when you\'re done, click the last button.',
       'replay.sources': 'Sources',
       'replay.save': 'Save to wiki',
       'replay.close': 'Close',
@@ -7552,21 +9516,21 @@ module.exports.run = function run(window, document, pet) {
       'real.checkPrompt': 'Tell me what\'s in the current working folder',
       'real.checkSay': 'Paste it into the Claude window. If it mentions raw and wiki, you\'re connected.',
       'real.ingestFolderTitle': 'One real cook (ingest)',
-      'real.ingestFolderBody': 'Paste the sentence below into the Claude Cowork chat. Claude will read the rules file (AGENTS.md), cook (ingest) the new ingredients in the raw folder, and write notes in wiki.\n\n`Read {root}/AGENTS.md and ingest the new ingredients in raw`\n\nIf it asks something like "Should I go with this scope?", skim it and go ahead. The cat will notice when new notes show up in wiki.\n\nOnce you\'ve pasted it, click **Done**.',
+      'real.ingestFolderBody': 'Paste the sentence below into the Claude Cowork chat. Claude will read the rules file (AGENTS.md), cook (ingest) the new ingredients in the raw folder, and write notes in wiki.\n\n`Read {root}/AGENTS.md and ingest the new ingredients in raw`\n\nIf it asks something like "Should I go with this scope?", skim it and go ahead. The cat will notice when new notes show up in wiki.',
       'real.ingestPrompt': 'Read {root}/AGENTS.md and ingest the new ingredients in the raw folder. Write the resulting notes in the wiki folder, and update wiki/index.md and wiki/log.md too.',
       'real.copyPrompt': 'Copy prompt',
       'real.waitFolder': 'Paste it and wait. I\'ll tell you as soon as a new note shows up in wiki.',
       'real.pasteTitle': 'A bundle for your AI',
-      'real.pasteBody': 'I bundled the rules file (AGENTS.md) + contents (index.md) + {n} uncooked ingredient(s) (files in the raw folder) into one block of text.\n\n**Copy prompt** → paste into your usual AI chat → copy the AI\'s whole answer → come back here.',
+      'real.pasteBody': 'I bundled the rules file (AGENTS.md) + contents (index.md) + your current notes + {n} uncooked ingredient(s) (files in the raw folder) into one block of text.\n\n{list}\n\n**Copy prompt** → paste into your usual AI chat → copy the AI\'s whole answer → come back here.',
       'real.pasteSay': 'When the AI answers, copy all of it and paste it into the window that opens.',
       'real.noFresh': 'There are no uncooked ingredients in the raw folder yet. Add one and call me again.',
       'real.noBlocks': 'The answer had no markers splitting it into notes, so I saved it as one note. You can ask the AI to split it later.',
       'real.rawAnswerName': 'Received answer {stamp}',
       'real.skipped': 'Skipped {n} path(s) outside wiki',
-      'real.pages': 'notes',
+      'real.pages': '{n} note(s)',
       'real.applied': 'Put {n} note(s) in wiki. Real cooking (ingest) done!',
       'real.copied': 'Copied. Paste it into your AI chat',
-      'real.copyFailed': 'Couldn\'t copy. Please copy the card text yourself',
+      'real.copyFailed': 'Couldn\'t copy. The text below is selected, so please copy it yourself',
       'real.cardsTitle': 'Graduation gift — 3 sentences for every day',
       'real.cardsBody': 'Click a button to copy. Then just paste it into your AI chat.',
       'real.card1': 'This week\'s cooking',
@@ -7587,18 +9551,128 @@ module.exports.run = function run(window, document, pet) {
       'poke.0': 'Hm?',
       'poke.1': 'I\'m right here.',
       'poke.2': 'Let\'s do this together.',
-      'demo.hello': 'Hi! I\'m your wiki roommate cat.||You\'re here because of the wiki, right?',
-      'demo.ask': 'Is this your first time in Obsidian?',
-      'demo.yes': 'Yes, first time',
-      'demo.no': 'I\'ve used it a bit',
-      'demo.first': 'Then let\'s start with the basics together.',
-      'demo.notFirst': 'Great, straight to the wiki then.',
-      'demo.goFolder': 'I\'ll walk over to the raw folder.',
-      'demo.point': 'This is the raw folder',
-      'demo.noExplorer': 'I can\'t see the File explorer, so I can\'t point at it. Please open the left sidebar.',
-      'demo.carry': 'I\'ll carry the sample note over to raw.',
-      'demo.busy': 'One sec, cooking (ingest)…',
-      'demo.done': 'Done! Test passed.',
+      'task.title': 'To do now',
+      'task.again': 'Show that again',
+      'task.hint': 'Hint',
+      'task.help': 'Do it for me',
+      'os.win': 'a Windows folder window',
+      'os.mac': 'a Finder window',
+      'cmd.next': 'Next bubble',
+      'cmd.prev': 'Previous bubble',
+      'cmd.review': 'Take the review quiz',
+      'cmd.cook': 'My wiki: cook (ingest)',
+      'cmd.ask': 'My wiki: ask (query)',
+      'cmd.clean': 'My wiki: clean up (lint)',
+      'cmd.today': 'My wiki: write today\'s three lines',
+      'map.againLabel': 'Reviewing',
+      'map.job': 'In progress',
+      'map.pause': 'Pause',
+      'map.stopJob': 'Stop',
+      'map.min': 'About {min} min',
+      'map.minLeft': 'About {min} min left',
+      'map.bookmark': 'Bookmark: {title}',
+      'map.toBookmark': 'Back to my place',
+      'map.fromStart': 'Restart this lesson',
+      'map.noNote': 'Couldn\'t find the note "{name}"',
+      'map.row.done': '{title}, done. Click to review',
+      'map.row.cur': '{title}, in progress. Click to continue',
+      'map.row.todo': '{title}. Click to start',
+      'map.row.locked': '{title}, locked',
+      'job.quiz': 'Review quiz',
+      'job.cook': 'Cooking (ingest)',
+      'job.ask': 'Asking (query)',
+      'job.clean': 'Wiki cleanup (lint)',
+      'quiz.title': 'Review quiz',
+      'quiz.due': '{n} question(s) you may be about to forget',
+      'quiz.go': 'Start',
+      'quiz.none': 'Nothing to review today',
+      'quiz.result': 'You got {ok} of {n} on the first try.',
+      'quiz.again': 'These lessons tripped you up: {list}. Click them in the course map to see them again.',
+      'notes.pick': 'Lesson to show notes for',
+      'notes.save': 'Save as a note',
+      'notes.saved': 'Saved as the note "{name}"',
+      'notes.already': 'Opened the note you already saved, "{name}"',
+      'restart.lessonsOnlyDesc': 'Resets only your progress and review record. Your notes stay, and the lessons won\'t overwrite them with older content.',
+      'restart.wipeNotesDesc': 'Moves the whole practice folder "{root}" to the trash and starts over. Ingredients and notes you added yourself go too.',
+      'set.folderTaken': 'A folder named "{name}" already exists, so the name wasn\'t changed',
+      'set.languageKept': 'The cat\'s language has changed. Notes in "{root}" keep the language they were created in.',
+      'set.aiMode': 'AI for my wiki',
+      'set.aiModeDesc': 'How cooking, asking and cleanup work: the Claude app with your folder connected, or copy and paste',
+      'set.aiModeAsk': 'Ask on first use',
+      'habit.cook': 'Let\'s do it',
+      'engine.welcomeBack': 'You\'re back! Let\'s pick up "{title}" where we left off.',
+      'engine.already': '"{task}" is already done. Let\'s move on.',
+      'engine.recapTitle': 'What you learned: {title}',
+      'engine.nextBtn': 'Next: {title} ({min} min)',
+      'engine.backTo': 'Back to: {title}',
+      'engine.finishOk': 'Great',
+      'engine.paused': 'Paused. Click the cat icon to continue',
+      'engine.error': 'Something went wrong and the lesson stopped. Click the cat icon to continue. ({why})',
+      'engine.declinedAsk': 'Nothing has changed yet. Want to look at it again?',
+      'engine.showAgain': 'Show it again',
+      'engine.skipCanceled': 'Didn\'t skip',
+      'engine.undoAsk': 'Undo what "{title}" made?',
+      'engine.undoAskBody': 'Notes this lesson made go to the trash, and notes it changed go back to how they were. You can take the lesson again from the start.',
+      'engine.undoYes': 'Undo',
+      'engine.undoLater': 'A later lesson ({id}) built on these notes. Undo from {id} first, in order.',
+      'replay.reading': 'Reading {name}…',
+      'replay.kept': 'The notes from this step are already in your wiki, so I left them as they are. This was just a replay.',
+      'replay.ingestDoneNew': 'Cooking (ingest) done! {a} new note(s) in wiki.',
+      'replay.queryDone': 'I\'m done',
+      'preview.titleChange': 'I\'ll update these notes',
+      'preview.folder': 'Folder',
+      'preview.new': 'New',
+      'preview.change': 'Changed',
+      'preview.append': 'Added to',
+      'paste.isPrompt': 'That\'s the prompt I gave you. Paste it into your AI chat, then bring back **the AI\'s answer**.',
+      'real.copySelf': 'Copy it yourself',
+      'real.pasteMore': 'It\'s too long for one go, so the other {n} will wait for the next cooking.',
+      'real.rescueTitle': 'Where are you stuck?',
+      'real.rescueBody': '1. If Claude can\'t find the folder: check that "{vault}" is selected in Cowork.\n2. If it\'s waiting for permission: click allow in the Claude window.\n3. If you lost the sentence: I\'ll copy it again.\n\nStill stuck? We can switch to copy and paste.',
+      'real.copyAgain': 'Copy it again',
+      'real.switchPaste': 'Switch to copy and paste',
+      'real.settled': 'The AI is done: {a} new note(s), {b} updated. Real cooking (ingest) done!',
+      'real.askPrompt': 'Following the rules in {root}/AGENTS.md, read {root}/wiki and answer. Look at wiki/index.md first, read the related notes, and cite the notes you used. If it\'s not in the records, tell me so.\n\nQuestion: {q}',
+      'hub.title': 'My wiki',
+      'hub.raws': 'Ingredients',
+      'hub.notes': 'Notes',
+      'hub.links': 'Links',
+      'hub.fresh': '{n} ingredient(s) not cooked (ingested) yet',
+      'hub.orphans': '{n} orphan note(s): {name}',
+      'hub.missing': '{n} note(s) linked but not written yet: {name}',
+      'hub.tidy': 'Everything is nicely linked',
+      'hub.noLines': 'No three lines yet today',
+      'hub.later': 'After you graduate, you can cook and ask right here',
+      'hub.today': 'Three lines',
+      'hub.cook': 'Cook',
+      'hub.ask': 'Ask',
+      'hub.clean': 'Clean up',
+      'hub.mode': 'AI: {mode}',
+      'hub.noMode': 'I\'ll ask which AI you use the first time',
+      'hub.noNotes': 'There are no notes in wiki yet. Let\'s cook (ingest) first.',
+      'hub.undo': 'Undo last change',
+      'hub.undoAsk': 'Undo the last change made from "My wiki"?',
+      'hub.undoAskBody': 'Notes it made go to the trash, and notes it changed go back to how they were. Edits made after that are lost too.',
+      'hub.introTitle': 'Graduation gift: My wiki',
+      'hub.introBody': 'The **My wiki** box is now open in the course map on the right. Your AI can\'t read your vault directly, so I\'ll bundle the notes it needs.\n\n1. **Three lines**: opens today\'s note in the raw folder.\n2. **Cook**: cooks (ingests) new ingredients (files in the raw folder).\n3. **Ask**: bundles the notes related to your question.\n4. **Clean up**: finds contradictions and missing notes.',
+      'hub.askTitle': 'Ask the wiki',
+      'hub.askHelp': 'Write it the way you\'d say it. I\'ll turn it into a prompt for your AI, with the wiki to answer from.',
+      'hub.askPlaceholder': 'e.g. Why did we push the schedule last month?',
+      'hub.askGo': 'Make the prompt',
+      'hub.askFolderBody': 'Copy the prompt with your question and paste it into the Claude Cowork chat. If you like the answer, say "Save this answer to the wiki."',
+      'hub.askFolderSay': 'Paste it and read the answer. Don\'t forget to open the cited notes and check.',
+      'hub.askPasteBody': 'I bundled your question, the rules and the related notes.\n\n**Copy prompt** → paste it into your usual AI chat and read the answer.',
+      'hub.askKeep': 'Got your answer? If it\'s worth coming back to, let\'s save it to the wiki.',
+      'hub.askSave': 'Save the answer',
+      'hub.askDone': 'No need',
+      'hub.askSaveHelp': 'Copy the AI\'s whole answer and paste it here. It goes into the answers folder in wiki.',
+      'hub.cleanTitle': 'Wiki cleanup (lint)',
+      'hub.cleanFolderBody': 'Copy the sentence and paste it into the Claude Cowork chat. Claude tells you what it found first; then ask it to fix only what you choose.',
+      'hub.cleanFolderSay': 'Paste it and read what comes back. You decide what gets fixed.',
+      'hub.cleanPasteBody': 'I bundled the rules, the contents and your current notes.\n\n**Copy prompt** → paste into your usual AI chat → copy the AI\'s whole answer → come back here. I\'ll show you every changed line before anything is fixed.',
+      'hub.cleanHelp': 'Copy the AI\'s whole answer and paste it here. You\'ll see what changes first.',
+      'hub.cleanNothing': 'There were no notes to fix in the answer, so nothing changed. If the AI pointed something out in words, give it a read.',
+      'hub.cleaned': 'All cleaned up! {n} note(s) fixed.',
     },
     zh: {
       'pet.clickNext': '点击继续 →',
@@ -7615,7 +9689,6 @@ module.exports.run = function run(window, document, pet) {
       'cmd.map': '打开进度地图',
       'cmd.resetPosition': '重置猫的位置',
       'cmd.togglePet': '显示 · 隐藏猫',
-      'cmd.demo': '演示：测试猫',
       'menu.size.small': '小',
       'menu.size.normal': '中',
       'menu.size.large': '大',
@@ -7629,9 +9702,6 @@ module.exports.run = function run(window, document, pet) {
       'map.allDoneSub': '接下来每天三行，每周一次 ingest。猫会时不时提醒你。',
       'map.notStarted': '尚未开始',
       'map.notStartedSub': 'Obsidian 基础（约 30 分钟）→ 制作 LLM Wiki（约 50 分钟）',
-      'map.stepOf': '第 {n} / {total} 步 · 约 {min} 分钟',
-      'map.running': '上课中…',
-      'map.replay': '从头再来',
       'map.start': '开始',
       'map.courseA': 'Obsidian 基础',
       'map.courseB': '制作 LLM Wiki',
@@ -7644,7 +9714,6 @@ module.exports.run = function run(window, document, pet) {
       'notes.empty': '猫讲解的时候，我只把要点记在这里。',
       'notes.none': '从 A1 开始，我会把猫讲的要点记在这里。',
       'restart.title': '从头开始课程',
-      'restart.body': '只把课程进度重置，还是连练习文件夹“{root}”里建的笔记也全部删除？删除的内容会移到回收站。',
       'restart.lessonsOnly': '只重置课程',
       'restart.wipeNotes': '连笔记一起重置',
       'restart.wiped': '已把练习文件夹里的 {n} 项移到回收站',
@@ -7657,7 +9726,7 @@ module.exports.run = function run(window, document, pet) {
       'set.sound': '音效',
       'set.soundDesc': '对话气泡 · 庆祝的声音',
       'set.practiceFolder': '练习文件夹名称',
-      'set.practiceFolderDesc': '课程唯一会创建文件的文件夹。留空则使用默认名称',
+      'set.practiceFolderDesc': '课程唯一会创建文件的文件夹。在这里改名，已建的文件夹也会一起改名。留空则使用默认名称',
       'set.habitCoach': '结业后的习惯提醒',
       'set.habitCoachDesc': '学完课程后，在 ingest 日提醒烹饪，在晚上提醒写三行（每天最多两次）',
       'set.ingestDay': 'ingest 日',
@@ -7684,14 +9753,13 @@ module.exports.run = function run(window, document, pet) {
       'engine.later': '稍后',
       'engine.laterOk': '好。准备好了就点最左边图标栏里的猫图标，我们从这里接着来。',
       'engine.allDone': '课程就到这里！之后只要每天记录，每周烹饪（ingest）一次就行。',
-      'engine.declined': '好，那就不建了。准备好了就点最左边图标栏里的猫图标。',
       'engine.answerWas': '答案是“{a}”。',
       'engine.undone': '撤销好了（{n} 项）。',
       'engine.nothingToUndo': '没有可以撤销的。',
       'replay.writing': '正在写 {name}…',
-      'replay.ingestDone': '烹饪（ingest）完成！在 wiki 里写了 {n} 篇笔记。',
+      'replay.ingestDone': '烹饪（ingest）完成！新增 {a} 篇笔记，修改了 {b} 篇已有笔记。',
       'replay.queryTitle': '想问什么？',
-      'replay.queryIntro': '点一个问题，AI 就会读维基，附上出处来回答。其他问题也可以点点看，都看完了就点“下一步”。',
+      'replay.queryIntro': '点一个问题，AI 就会读维基，附上出处来回答。其他问题也可以点点看，都看完了就点最下面的按钮。',
       'replay.sources': '出处',
       'replay.save': '保存到维基',
       'replay.close': '关闭',
@@ -7714,21 +9782,21 @@ module.exports.run = function run(window, document, pet) {
       'real.checkPrompt': '告诉我当前工作文件夹里有什么',
       'real.checkSay': '粘贴到 Claude 窗口里试试。它提到 raw 和 wiki 就说明连上了。',
       'real.ingestFolderTitle': '真正烹饪（ingest）一次',
-      'real.ingestFolderBody': '把下面这句粘贴到 Claude Cowork 的对话框里就行。Claude 会读规则文件（AGENTS.md），把 raw 文件夹里的新食材（raw 文件夹里的文件）烹饪（ingest）好，在 wiki 里写成笔记。\n\n`读一下 {root}/AGENTS.md，然后 ingest raw 里的新食材`\n\n如果它问“按这个范围做吗？”，看一眼就继续。wiki 里出现新笔记时，我会发现的。\n\n粘贴好了就点**做好了**。',
+      'real.ingestFolderBody': '把下面这句粘贴到 Claude Cowork 的对话框里就行。Claude 会读规则文件（AGENTS.md），把 raw 文件夹里的新食材（raw 文件夹里的文件）烹饪（ingest）好，在 wiki 里写成笔记。\n\n`读一下 {root}/AGENTS.md，然后 ingest raw 里的新食材`\n\n如果它问“按这个范围做吗？”，看一眼就继续。wiki 里出现新笔记时，我会发现的。',
       'real.ingestPrompt': '请读 {root}/AGENTS.md，然后 ingest raw 文件夹里的新食材。把结果笔记写进 wiki 文件夹，并更新 wiki/index.md 和 wiki/log.md。',
       'real.copyPrompt': '复制提示词',
       'real.waitFolder': '粘贴后等一等。wiki 里一出现新笔记，我马上告诉你。',
       'real.pasteTitle': '给 AI 的打包内容',
-      'real.pasteBody': '我把规则文件（AGENTS.md）+ 目录（index.md）+ {n} 份还没烹饪（ingest）的食材（raw 文件夹里的文件）打包成了一整段文字。\n\n**复制提示词** → 粘贴到你常用的 AI 对话 → 把 AI 的回答整个复制 → 回到这里。',
+      'real.pasteBody': '我把规则文件（AGENTS.md）+ 目录（index.md）+ 现有笔记 + {n} 份还没烹饪（ingest）的食材（raw 文件夹里的文件）打包成了一整段文字。\n\n{list}\n\n**复制提示词** → 粘贴到你常用的 AI 对话 → 把 AI 的回答整个复制 → 回到这里。',
       'real.pasteSay': 'AI 回答后，把它全部复制，粘贴到弹出的窗口里。',
       'real.noFresh': 'raw 文件夹里还没有待烹饪（ingest）的食材（raw 文件夹里的文件）。放一份进去再叫我。',
       'real.noBlocks': '回答里没有拆分笔记的标记，我先存成了一篇笔记。之后也可以让 AI 帮你拆开。',
       'real.rawAnswerName': '收到的回答 {stamp}',
       'real.skipped': '已跳过 {n} 个 wiki 之外的路径',
-      'real.pages': '篇',
+      'real.pages': '{n} 篇笔记',
       'real.applied': '已在 wiki 里放入 {n} 篇笔记。真正的烹饪（ingest）完成！',
       'real.copied': '已复制。请粘贴到 AI 对话中',
-      'real.copyFailed': '复制失败。请手动复制卡片内容',
+      'real.copyFailed': '复制失败。下面的文字已选中，请手动复制',
       'real.cardsTitle': '结业礼物 — 每天都能用的三句话',
       'real.cardsBody': '点按钮就会复制。粘贴到 AI 对话里就行。',
       'real.card1': '整理这周',
@@ -7749,18 +9817,128 @@ module.exports.run = function run(window, document, pet) {
       'poke.0': '嗯？',
       'poke.1': '我在这儿。',
       'poke.2': '一起来吧。',
-      'demo.hello': '你好！我是你的维基室友猫。||是听说了维基才来的吧？',
-      'demo.ask': '第一次用 Obsidian 吗？',
-      'demo.yes': '对，第一次',
-      'demo.no': '用过一点',
-      'demo.first': '那我们从基础开始。',
-      'demo.notFirst': '好，那直接进维基。',
-      'demo.goFolder': '我去那边的 raw 文件夹看看。',
-      'demo.point': '这里就是 raw 文件夹',
-      'demo.noExplorer': '看不到文件列表，没法指给你看。请打开左侧面板。',
-      'demo.carry': '我把示例文章叼到 raw 里去。',
-      'demo.busy': '稍等，烹饪（ingest）中…',
-      'demo.done': '完成！测试通过。',
+      'task.title': '现在要做',
+      'task.again': '再看说明',
+      'task.hint': '提示',
+      'task.help': '帮我做',
+      'os.win': 'Windows 文件夹窗口',
+      'os.mac': '访达窗口',
+      'cmd.next': '下一句',
+      'cmd.prev': '上一句',
+      'cmd.review': '做复习测验',
+      'cmd.cook': '我的维基：烹饪（ingest）',
+      'cmd.ask': '我的维基：提问（query）',
+      'cmd.clean': '我的维基：清理（lint）',
+      'cmd.today': '我的维基：写今天的三行',
+      'map.againLabel': '正在重看',
+      'map.job': '正在进行',
+      'map.pause': '暂停',
+      'map.stopJob': '停止',
+      'map.min': '约 {min} 分钟',
+      'map.minLeft': '约剩 {min} 分钟',
+      'map.bookmark': '书签：{title}',
+      'map.toBookmark': '回到原处',
+      'map.fromStart': '从头听这一课',
+      'map.noNote': '找不到“{name}”笔记',
+      'map.row.done': '{title}，已完成。点击重看',
+      'map.row.cur': '{title}，进行中。点击继续',
+      'map.row.todo': '{title}。点击开始',
+      'map.row.locked': '{title}，未解锁',
+      'job.quiz': '复习测验',
+      'job.cook': '烹饪（ingest）',
+      'job.ask': '提问（query）',
+      'job.clean': '维基清理（lint）',
+      'quiz.title': '复习测验',
+      'quiz.due': '{n} 道快要忘记的题',
+      'quiz.go': '开始',
+      'quiz.none': '今天没有要复习的题',
+      'quiz.result': '{n} 道题里，你一次答对了 {ok} 道。',
+      'quiz.again': '这些课还有点模糊：{list}。在课程地图里点一下就能重看。',
+      'notes.pick': '选择要看笔记的课',
+      'notes.save': '把笔记存进仓库',
+      'notes.saved': '已保存为“{name}”笔记',
+      'notes.already': '已打开之前保存的“{name}”笔记',
+      'restart.lessonsOnlyDesc': '只重置进度和复习记录。已建的笔记保持原样，课程也不会用旧内容覆盖它们。',
+      'restart.wipeNotesDesc': '把整个练习文件夹“{root}”移到回收站，从头开始。你自己放进去的食材和笔记也会一起删除。',
+      'set.folderTaken': '已经有“{name}”文件夹，所以没有改名',
+      'set.languageKept': '猫说的语言已更改。“{root}”里的笔记仍沿用最初的语言。',
+      'set.aiMode': '我的维基使用的 AI',
+      'set.aiModeDesc': '烹饪、提问、清理用哪种方式：连接了文件夹的 Claude 应用，或复制粘贴',
+      'set.aiModeAsk': '第一次使用时询问',
+      'habit.cook': '现在就做',
+      'engine.welcomeBack': '你回来啦！“{title}”从刚才的地方接着来。',
+      'engine.already': '“{task}”已经做好了，直接往下走。',
+      'engine.recapTitle': '今天学到的：{title}',
+      'engine.nextBtn': '下一课：{title}（{min} 分钟）',
+      'engine.backTo': '回到：{title}',
+      'engine.finishOk': '好的',
+      'engine.paused': '课程已暂停。点猫图标就能继续',
+      'engine.error': '出了点问题，课程停下了。点猫图标可以继续。（{why}）',
+      'engine.declinedAsk': '还什么都没改。要再看一次要创建的内容吗？',
+      'engine.showAgain': '再看一次',
+      'engine.skipCanceled': '没有跳过',
+      'engine.undoAsk': '要撤销“{title}”里创建的内容吗？',
+      'engine.undoAskBody': '这一课创建的笔记会移到回收站，改过的笔记会恢复原样。这一课可以从头再听。',
+      'engine.undoYes': '撤销',
+      'engine.undoLater': '后面的课（{id}）在这些笔记上又写了内容。请先从 {id} 开始依次撤销。',
+      'replay.reading': '正在读 {name}…',
+      'replay.kept': '这一步的笔记维基里已经有了，所以保持原样，只是再演示了一遍。',
+      'replay.ingestDoneNew': '烹饪（ingest）完成！wiki 里新增了 {a} 篇笔记。',
+      'replay.queryDone': '看完了',
+      'preview.titleChange': '我会这样修改已有的笔记',
+      'preview.folder': '文件夹',
+      'preview.new': '新笔记',
+      'preview.change': '修改',
+      'preview.append': '追加',
+      'paste.isPrompt': '这是我给你的提示词。把它粘贴到 AI 对话里，再把 **AI 的回答**复制过来。',
+      'real.copySelf': '手动复制',
+      'real.pasteMore': '一次放不下，剩下的 {n} 份下次再烹饪。',
+      'real.rescueTitle': '卡在哪里了？',
+      'real.rescueBody': '1. Claude 找不到文件夹：看看 Cowork 里是否选中了“{vault}”文件夹。\n2. 停在询问权限：在 Claude 窗口里点允许。\n3. 句子丢了：我再复制一次。\n\n还是不行的话，可以改用复制粘贴。',
+      'real.copyAgain': '再复制一次',
+      'real.switchPaste': '改用复制粘贴',
+      'real.settled': 'AI 写好了：新笔记 {a} 篇，修改 {b} 篇。真正的烹饪（ingest）完成！',
+      'real.askPrompt': '请按 {root}/AGENTS.md 的规则，读 {root}/wiki 来回答。先看 wiki/index.md，再读相关笔记，并注明参考了哪些笔记。记录里没有的话，就直说没有。\n\n问题：{q}',
+      'hub.title': '我的维基',
+      'hub.raws': '食材',
+      'hub.notes': '笔记',
+      'hub.links': '链接',
+      'hub.fresh': '还有 {n} 份食材没烹饪（ingest）',
+      'hub.orphans': '孤立笔记 {n} 篇：{name}',
+      'hub.missing': '有链接但还没写的笔记 {n} 篇：{name}',
+      'hub.tidy': '都连接得很好',
+      'hub.noLines': '今天的三行还没写',
+      'hub.later': '结业后，可以直接在这里烹饪和提问',
+      'hub.today': '今天三行',
+      'hub.cook': '烹饪',
+      'hub.ask': '提问',
+      'hub.clean': '清理',
+      'hub.mode': '使用的 AI：{mode}',
+      'hub.noMode': '第一次使用时会问你用哪个 AI',
+      'hub.noNotes': 'wiki 里还没有笔记。先烹饪（ingest）吧。',
+      'hub.undo': '撤销上次操作',
+      'hub.undoAsk': '要撤销在“我的维基”里最后写入的内容吗？',
+      'hub.undoAskBody': '当时创建的笔记会移到回收站，改过的笔记恢复到之前的内容。之后的修改也会一并丢失。',
+      'hub.introTitle': '结业礼物：我的维基',
+      'hub.introBody': '右边的课程地图里打开了**我的维基**框。你的 AI 不能直接读仓库，所以需要的笔记由我来打包。\n\n1. **今天三行**：在 raw 文件夹里打开今天的笔记。\n2. **烹饪**：烹饪（ingest）新食材（raw 文件夹里的文件）。\n3. **提问**：把和问题相关的笔记一起打包。\n4. **清理**：找出矛盾的说法和缺少的笔记。',
+      'hub.askTitle': '向维基提问',
+      'hub.askHelp': '用平常的话写就行。我会把它做成给 AI 的提示词，让它根据维基回答。',
+      'hub.askPlaceholder': '例如：上个月为什么推迟了日程？',
+      'hub.askGo': '生成提问',
+      'hub.askFolderBody': '复制包含问题的句子，粘贴到 Claude Cowork 的对话框。喜欢这个回答的话，说一句“把这个回答保存到维基”就行。',
+      'hub.askFolderSay': '粘贴后读一读回答。别忘了打开注明的笔记核对一下。',
+      'hub.askPasteBody': '我把问题、规则和相关笔记打包好了。\n\n**复制提示词** → 粘贴到你常用的 AI 对话里，读一读回答。',
+      'hub.askKeep': '拿到回答了吗？值得以后再看的话，就存进维基吧。',
+      'hub.askSave': '保存回答',
+      'hub.askDone': '不用了',
+      'hub.askSaveHelp': '把 AI 的回答全部复制粘贴到这里。会保存到 wiki 里的回答文件夹（answers）。',
+      'hub.cleanTitle': '维基清理（lint）',
+      'hub.cleanFolderBody': '复制句子，粘贴到 Claude Cowork 的对话框。Claude 会先说发现了什么，你再让它只改你选的部分。',
+      'hub.cleanFolderSay': '粘贴后看看结果。改什么由你决定。',
+      'hub.cleanPasteBody': '我把规则、目录和现有笔记打包好了。\n\n**复制提示词** → 粘贴到你常用的 AI 对话 → 把 AI 的回答整个复制 → 回到这里。修改之前会先给你看改动的行。',
+      'hub.cleanHelp': '把 AI 的回答全部复制粘贴到这里。会先给你看哪些地方会改。',
+      'hub.cleanNothing': '回答里没有要修改的笔记，所以什么都没改。AI 用文字提到的内容，可以读一读。',
+      'hub.cleaned': '清理完成！改好了 {n} 篇笔记。',
     },
   };
 
@@ -12170,6 +14348,7 @@ const bubbleEl = document.getElementById('bubble');
 const cardEl = document.getElementById('card');
 const pointEl = document.getElementById('point');
 const replayEl = document.getElementById('replay');
+const taskEl = document.getElementById('task');
 const fieldEl = document.getElementById('field');
 const fctx = fieldEl.getContext('2d');
 const sprite = new PetSprite.PetRenderer(canvas);
@@ -12186,6 +14365,12 @@ const esc = (v) => String(v).replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&
 const rand = (a, b) => a + Math.random() * (b - a);
 // **굵게** · `코드` 만 받는 작은 마크다운
 const inline = (s) => esc(s).replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>');
+// 카드에선 [[노트]] 도 누를 수 있다 (코드 칸 안의 것은 글자 그대로)
+const inlineLinks = (s) =>
+  String(s)
+    .split(/(`[^`]+`)/)
+    .map((x) => (x[0] === '`' ? inline(x) : inline(x).replace(/\[\[([^\]|#]+)\]\]/g, '<button type="button" class="wl" data-note="$1">$1</button>')))
+    .join('');
 const plain = (s) => String(s).replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
 
 // ---------- 설정 ----------
@@ -12543,7 +14728,7 @@ pet.onCard((c) => {
   body.innerHTML = String(c.body || '')
     .split(/\n{2,}|\n/)
     .filter((s) => s.trim())
-    .map((s) => `<p>${inline(s)}</p>`)
+    .map((s) => `<p>${inlineLinks(s)}</p>`)
     .join('');
   cardEl.querySelector('.figure').innerHTML = figureHtml(c.figure);
   const btns = cardEl.querySelector('.card-buttons');
@@ -12572,8 +14757,49 @@ function closeCard(i) {
   setTimeout(() => !card && (cardEl.hidden = true), 150);
   pet.cardReply(c.id, i);
 }
-cardEl.addEventListener('click', () => {
+pet.onCardClear(() => {
+  card = null;
+  cardEl.classList.remove('show');
+  cardEl.hidden = true;
+});
+cardEl.addEventListener('click', (e) => {
+  const link = e.target.closest('.wl');
+  if (link) return pet.note(link.dataset.note);
   if (card && !(card.buttons || []).length) closeCard(-1);
+});
+
+// ---------- 지금 할 일 ----------
+// 사용자 차례에 고양이 머리 위에 떠 있는 칸. 무엇을 하면 되는지 · 얼마나 했는지 · 막혔을 때 누를 것
+
+pet.onTask((t) => {
+  taskEl.hidden = !t;
+  if (t) {
+    const set = (cls, text) => {
+      const el = taskEl.querySelector(cls);
+      el.textContent = text || '';
+      el.hidden = !text;
+    };
+    set('.task-label', T.t('task.title'));
+    set('.task-text', t.text);
+    set('.task-count', t.need > 1 ? `${t.have || 0}/${t.need}` : '');
+    set('.task-again', past.length ? T.t('task.again') : '');
+    set('.task-hint', t.hint ? T.t('task.hint') : '');
+    set('.task-help', t.help);
+  }
+  placeOverlays();
+  recheckHover();
+});
+taskEl.querySelector('.task-again').addEventListener('click', () => {
+  if (!current && viewAt == null && navOk()) goPrev();
+});
+taskEl.querySelector('.task-hint').addEventListener('click', () => pet.taskButton('hint'));
+taskEl.querySelector('.task-help').addEventListener('click', () => pet.taskButton('help'));
+
+// 단축키 명령: 다음 · 이전 말풍선. 버튼이 하나뿐인 카드는 "다음"으로 닫힌다
+pet.onNav((dir) => {
+  if (dir === 'prev') return void (navOk() && goPrev());
+  if (card) return void ((card.buttons || []).length < 2 && closeCard((card.buttons || []).length - 1));
+  if (navOk()) goNext();
 });
 
 // ---------- 가리키기 ----------
@@ -12952,6 +15178,13 @@ function placeOverlays() {
     bubbleEl.style.setProperty('--tail-x', `${Math.round(clamp(catX - x, -room, room))}px`);
     stack = h + 18;
   }
+  if (!taskEl.hidden) {
+    // 말풍선이 떠 있으면 그 위로 올라간다. 위에 자리가 없으면 말풍선에 양보하고 화면 맨 위에
+    const h = taskEl.offsetHeight;
+    taskEl.style.left = `${keepInX(taskEl)}px`;
+    taskEl.style.bottom = `${Math.round(clamp(headPx + 10 + stack, 8, Math.max(8, window.innerHeight - h - 8)))}px`;
+    stack += h + 10;
+  }
   if (!cardEl.hidden) {
     const h = cardEl.offsetHeight;
     const bottom = Math.max(8, Math.min(window.innerHeight - h - 8, headPx + 10 + stack));
@@ -13118,7 +15351,7 @@ function setOver(v) {
 }
 function hoverTest(e) {
   overPetNow = isOverPet(e);
-  const r = overPetNow || isOverEl(bubbleEl, e) || isOverEl(cardEl, e) || isOverEl(replayEl, e, 6);
+  const r = overPetNow || isOverEl(bubbleEl, e) || isOverEl(cardEl, e) || isOverEl(taskEl, e) || isOverEl(replayEl, e, 6);
   updateReplay();
   return r;
 }

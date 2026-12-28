@@ -14,12 +14,17 @@ const API = [
   ['bubbleReply', 'send', 'pet:bubble-reply'], // (ask, i) 질문에 대답
   ['cardReply', 'send', 'pet:card-reply'], // (id, i) 카드 버튼
   ['arrived', 'send', 'pet:arrived'], // (id) goto · carry 가 끝났다
+  ['taskButton', 'send', 'pet:task-button'], // 'hint' | 'help' 지금 할 일 칸의 버튼
+  ['note', 'send', 'pet:note'], // (이름) 카드 속 [[노트]] 를 눌렀다
   ['open', 'send', 'pet:open'], // 더블클릭
   ['context', 'send', 'pet:context'], // 우클릭
   ['onConfig', 'on', 'pet:config'],
   ['onBubble', 'on', 'pet:bubble'], // { id, text, kind, ask, choices, ms }
   ['onBubbleClear', 'on', 'pet:bubble-clear'],
   ['onCard', 'on', 'pet:card'], // { id, title, body, buttons }
+  ['onCardClear', 'on', 'pet:card-clear'],
+  ['onTask', 'on', 'pet:task'], // { text, have, need, hint, help } | null 지금 할 일
+  ['onNav', 'on', 'pet:nav'], // 'next' | 'prev' (단축키 명령)
   ['onAction', 'on', 'pet:action'], // 모션 키
   ['onGoto', 'on', 'pet:goto'], // { id, x, run }
   ['onPoint', 'on', 'pet:point'], // { on, x, y, label, dir }

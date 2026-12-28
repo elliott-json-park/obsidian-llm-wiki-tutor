@@ -7,6 +7,9 @@
 // 적힌 줄은 data.json 의 state.notes = { lessonId, lines: [글] } 에 둔다.
 'use strict';
 
+// 필기를 노트로 남기는 폴더 (연습 폴더 안)
+const FOLDER = { ko: '수업 필기', en: 'Lesson notes', zh: '课堂笔记' };
+
 class LectureNotes {
   constructor(plugin) {
     this.plugin = plugin;
@@ -81,6 +84,27 @@ class LectureNotes {
     st.lines = [...all, ...have.filter((t) => !all.includes(t))];
     this.plugin.saveSoon();
     this.emit({ type: 'all' });
+  }
+
+  // 그 레슨의 필기를 연습 폴더에 노트로 남긴다. 이미 있으면(고쳐 썼을 수 있으니) 덮지 않고 열기만 한다
+  async saveToVault(lessonId = this.lessonId) {
+    const { plugin } = this;
+    const E = plugin.engine;
+    const T = plugin.T;
+    const L = E.lesson(lessonId);
+    const all = this.all(lessonId);
+    if (!L || !all.length) return;
+    const safe = (s) => s.replace(/[\\/:*?"<>|#^[\]]/g, ' ').replace(/\s+/g, ' ').trim();
+    const name = safe(`${L.id} ${E.content(L.title)}`);
+    const path = `practice:${FOLDER[E.lang] || FOLDER.ko}/${name}.md`;
+    const body = all.map((t) => (t.startsWith('## ') ? `\n${t}\n` : /^\d+[.)] /.test(t) ? t : `- ${t}`)).join('\n');
+    const old = plugin.app.vault.getAbstractFileByPath(E.path(path));
+    if (!old) {
+      await plugin.practice.apply({ op: 'note', path, content: `# ${L.id} · ${E.text(L.title)}\n${body}\n` }, 'notes', (x) => x);
+      if (plugin.state.snapshots) delete plugin.state.snapshots.notes;
+    }
+    await E.openNote(E.path(path));
+    plugin.notice(T.t(old ? 'notes.already' : 'notes.saved', { name }));
   }
 
   emit(ev) {

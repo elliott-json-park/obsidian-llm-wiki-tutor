@@ -5,6 +5,7 @@ const bubbleEl = document.getElementById('bubble');
 const cardEl = document.getElementById('card');
 const pointEl = document.getElementById('point');
 const replayEl = document.getElementById('replay');
+const taskEl = document.getElementById('task');
 const fieldEl = document.getElementById('field');
 const fctx = fieldEl.getContext('2d');
 const sprite = new PetSprite.PetRenderer(canvas);
@@ -21,6 +22,12 @@ const esc = (v) => String(v).replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&
 const rand = (a, b) => a + Math.random() * (b - a);
 // **굵게** · `코드` 만 받는 작은 마크다운
 const inline = (s) => esc(s).replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>');
+// 카드에선 [[노트]] 도 누를 수 있다 (코드 칸 안의 것은 글자 그대로)
+const inlineLinks = (s) =>
+  String(s)
+    .split(/(`[^`]+`)/)
+    .map((x) => (x[0] === '`' ? inline(x) : inline(x).replace(/\[\[([^\]|#]+)\]\]/g, '<button type="button" class="wl" data-note="$1">$1</button>')))
+    .join('');
 const plain = (s) => String(s).replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
 
 // ---------- 설정 ----------
@@ -378,7 +385,7 @@ pet.onCard((c) => {
   body.innerHTML = String(c.body || '')
     .split(/\n{2,}|\n/)
     .filter((s) => s.trim())
-    .map((s) => `<p>${inline(s)}</p>`)
+    .map((s) => `<p>${inlineLinks(s)}</p>`)
     .join('');
   cardEl.querySelector('.figure').innerHTML = figureHtml(c.figure);
   const btns = cardEl.querySelector('.card-buttons');
@@ -407,8 +414,49 @@ function closeCard(i) {
   setTimeout(() => !card && (cardEl.hidden = true), 150);
   pet.cardReply(c.id, i);
 }
-cardEl.addEventListener('click', () => {
+pet.onCardClear(() => {
+  card = null;
+  cardEl.classList.remove('show');
+  cardEl.hidden = true;
+});
+cardEl.addEventListener('click', (e) => {
+  const link = e.target.closest('.wl');
+  if (link) return pet.note(link.dataset.note);
   if (card && !(card.buttons || []).length) closeCard(-1);
+});
+
+// ---------- 지금 할 일 ----------
+// 사용자 차례에 고양이 머리 위에 떠 있는 칸. 무엇을 하면 되는지 · 얼마나 했는지 · 막혔을 때 누를 것
+
+pet.onTask((t) => {
+  taskEl.hidden = !t;
+  if (t) {
+    const set = (cls, text) => {
+      const el = taskEl.querySelector(cls);
+      el.textContent = text || '';
+      el.hidden = !text;
+    };
+    set('.task-label', T.t('task.title'));
+    set('.task-text', t.text);
+    set('.task-count', t.need > 1 ? `${t.have || 0}/${t.need}` : '');
+    set('.task-again', past.length ? T.t('task.again') : '');
+    set('.task-hint', t.hint ? T.t('task.hint') : '');
+    set('.task-help', t.help);
+  }
+  placeOverlays();
+  recheckHover();
+});
+taskEl.querySelector('.task-again').addEventListener('click', () => {
+  if (!current && viewAt == null && navOk()) goPrev();
+});
+taskEl.querySelector('.task-hint').addEventListener('click', () => pet.taskButton('hint'));
+taskEl.querySelector('.task-help').addEventListener('click', () => pet.taskButton('help'));
+
+// 단축키 명령: 다음 · 이전 말풍선. 버튼이 하나뿐인 카드는 "다음"으로 닫힌다
+pet.onNav((dir) => {
+  if (dir === 'prev') return void (navOk() && goPrev());
+  if (card) return void ((card.buttons || []).length < 2 && closeCard((card.buttons || []).length - 1));
+  if (navOk()) goNext();
 });
 
 // ---------- 가리키기 ----------
@@ -787,6 +835,13 @@ function placeOverlays() {
     bubbleEl.style.setProperty('--tail-x', `${Math.round(clamp(catX - x, -room, room))}px`);
     stack = h + 18;
   }
+  if (!taskEl.hidden) {
+    // 말풍선이 떠 있으면 그 위로 올라간다. 위에 자리가 없으면 말풍선에 양보하고 화면 맨 위에
+    const h = taskEl.offsetHeight;
+    taskEl.style.left = `${keepInX(taskEl)}px`;
+    taskEl.style.bottom = `${Math.round(clamp(headPx + 10 + stack, 8, Math.max(8, window.innerHeight - h - 8)))}px`;
+    stack += h + 10;
+  }
   if (!cardEl.hidden) {
     const h = cardEl.offsetHeight;
     const bottom = Math.max(8, Math.min(window.innerHeight - h - 8, headPx + 10 + stack));
@@ -953,7 +1008,7 @@ function setOver(v) {
 }
 function hoverTest(e) {
   overPetNow = isOverPet(e);
-  const r = overPetNow || isOverEl(bubbleEl, e) || isOverEl(cardEl, e) || isOverEl(replayEl, e, 6);
+  const r = overPetNow || isOverEl(bubbleEl, e) || isOverEl(cardEl, e) || isOverEl(taskEl, e) || isOverEl(replayEl, e, 6);
   updateReplay();
   return r;
 }

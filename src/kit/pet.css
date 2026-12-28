@@ -337,6 +337,89 @@ body.dragging #pet {
   display: none;
 }
 
+/* 카드 속 [[노트]] */
+.wl {
+  font: inherit;
+  font-weight: 700;
+  color: var(--accent2);
+  background: none;
+  border: 0;
+  padding: 0;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.wl:hover {
+  color: var(--accent);
+}
+
+/* ---------- 지금 할 일 ---------- */
+
+.task {
+  position: absolute;
+  z-index: 4;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: 420px;
+  box-sizing: border-box;
+  padding: 8px 12px 6px;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.4;
+  word-break: keep-all;
+  border: 2px solid var(--ink);
+  border-left: 7px solid var(--accent);
+  border-radius: 8px;
+  box-shadow: 3px 3px 0 rgba(58, 33, 24, 0.22);
+}
+.task-label {
+  display: block;
+  font-size: 12px;
+  font-weight: 800;
+  color: #b4532f;
+}
+.task-text {
+  font-weight: 700;
+}
+.task-count {
+  margin-left: 8px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #ffe2a8;
+  font-size: 12.5px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+.task-buttons {
+  display: flex;
+  gap: 4px 14px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+.task-buttons button {
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #6f5446;
+  background: none;
+  border: 0;
+  padding: 3px 0;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.task-buttons button:hover {
+  color: #b4532f;
+}
+
+/* 글쇠로 옮겨 다닐 때 */
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 /* ---------- 인포그래픽 ---------- */
 
 .figure {
