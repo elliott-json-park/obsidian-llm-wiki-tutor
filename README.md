@@ -72,6 +72,10 @@ Obsidian desktop (the cat stage is desktop-only). Nothing else — no API key, n
 - **Vault Pet.** If the Vault Pet plugin is also enabled, this plugin asks it to hide its cat during a lesson (`host.hideFor`) and shows it again afterwards. Off in settings.
 - The cat renderer and stage come from [Vault Pet](https://github.com/elliott-json-park/obsidian-vault-pet) (MIT) by the same author. No affiliation with Anthropic, OpenAI or Obsidian.
 
+## Support
+
+LLM Wiki Tutor is free, and every feature works without paying. If it helps you, you can [buy me a coffee](https://buymeacoffee.com/elliottpark).
+
 ## Development
 
 ```sh

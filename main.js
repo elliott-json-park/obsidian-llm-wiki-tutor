@@ -1,5 +1,5 @@
 /*
- * LLM Wiki Tutor 1.0.3 — Obsidian plugin (built 2026-12-27)
+ * LLM Wiki Tutor 1.0.4 — Obsidian plugin (built 2026-12-28)
  * 소스: src/ (node scripts/build.js 로 이 파일을 만든다)
  * 고양이 렌더러는 Vault Pet (MIT) 에서 가져왔다.
  */
