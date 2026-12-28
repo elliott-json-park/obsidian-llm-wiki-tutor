@@ -10,6 +10,9 @@
 const path = require('path');
 const { ALL, NOTES_MISSING } = require(path.join(__dirname, '..', 'src', 'core', 'lessons'));
 const { CONDS, writtenLines } = require(path.join(__dirname, '..', 'src', 'core', 'checks'));
+const wikiindex = require(path.join(__dirname, '..', 'src', 'core', 'wikiindex'));
+const review = require(path.join(__dirname, '..', 'src', 'core', 'review'));
+const { diffLines, changedOnly } = require(path.join(__dirname, '..', 'src', 'core', 'diff'));
 const I18N = require(path.join(__dirname, '..', 'src', 'kit', 'i18n'));
 
 let fails = 0;
@@ -20,9 +23,9 @@ const fail = (m) => {
 };
 
 const LANGS = ['ko', 'en', 'zh'];
-const STEP_KEYS = ['say', 'card', 'faq', 'do', 'write', 'writes', 'waitFor', 'quiz', 'if', 'showInFolder', 'open', 'replay', 'real', 'command', 'stop', 'done'];
+const STEP_KEYS = ['say', 'card', 'faq', 'do', 'write', 'writes', 'waitFor', 'quiz', 'if', 'showInFolder', 'open', 'replay', 'real', 'command', 'skipCourse', 'stop', 'done'];
 const REPLAYS = ['raw', 'ingest', 'query', 'lint', 'schema'];
-const REALS = ['askMode', 'folderGuide', 'ingest', 'promptCards'];
+const REALS = ['askMode', 'folderGuide', 'ingest', 'rescue', 'settle', 'promptCards'];
 const clipboard = require(path.join(__dirname, '..', 'src', 'core', 'clipboard'));
 const { SAMPLES } = require(path.join(__dirname, '..', 'src', 'core', 'samples'));
 const DOS = ['goto', 'point', 'unpoint', 'carry', 'prop', 'act', 'fx', 'mood', 'wait'];
@@ -114,6 +117,9 @@ function checkStep(s, where) {
   } else if (kind === 'waitFor') {
     if (!CONDS[s.waitFor]) fail(`${where}: unknown condition ${s.waitFor}`);
     for (const v of Object.values(s.args || {})) if (v && typeof v === 'object' && !PRACTICE.test(v)) fail(`${where}: bad arg ${JSON.stringify(v)}`);
+    if (s.task) checkText(s.task, where + '.task');
+    if (s.helpAsk) checkText(s.helpAsk, where + '.helpAsk');
+    if (s.helpLabel) checkText(s.helpLabel, where + '.helpLabel');
     if (s.hint) {
       if (s.hint.say) checkText(s.hint.say, where + '.hint');
       if (s.hint.anchor && !ANCHOR.test(s.hint.anchor)) fail(`${where}: bad hint anchor`);
@@ -172,6 +178,82 @@ for (const l of LANGS.slice(1)) {
   if (SAMPLES.ko.LINT.fix.length !== SAMPLES[l].LINT.fix.length) fail(`samples: lint fix length differs (${l})`);
   // B7 예시 규칙(11차)은 아직 한국어판만 있다. en · zh 를 다시 옮길 때까지 번역 대기로 센다
   if (SAMPLES.ko.SCHEMA.after.length !== SAMPLES[l].SCHEMA.after.length) pending++;
+}
+
+// 위키가 말이 되는지: 단계마다 노트의 [[연결]] 이 그때 있는 노트를 가리키는지 (일부러 비워 둔 개념은 청소 단계에서 생긴다),
+// 목차에 적힌 노트가 다 있고 · 있는 노트가 목차에 다 있는지, 질문의 출처가 답할 때 이미 있는지
+{
+  const base = (p) => p.split('/').pop().replace(/\.md$/, '');
+  const links = (s) => [...String(s).matchAll(/\[\[([^\]|#]+)/g)].map((m) => base(m[1]).trim());
+  for (const lang of LANGS) {
+    const S = SAMPLES[lang];
+    const vault = new Map();
+    const put = (list) => {
+      for (const w of list) vault.set(w.path, w.op === 'append' ? (vault.get(w.path) || '') + w.content : w.content);
+    };
+    const raws = () => S.RAW.forEach((r) => vault.set(r.path || `practice:raw/${r.name}`, r.content));
+    raws();
+    const check = (at, strict) => {
+      const names = new Set([...vault.keys()].map(base));
+      for (const [p, text] of vault) {
+        if (!strict && !/index\.md$/.test(p)) continue;
+        for (const l of links(text)) if (!names.has(l)) fail(`samples.${lang} ${at}: ${base(p)} → [[${l}]] 없음`);
+      }
+      const idx = new Set(wikiindex.entries(vault.get('practice:wiki/index.md')).map((e) => e.target));
+      for (const p of vault.keys()) if (/^practice:wiki\/(sources|concepts)\//.test(p) && !idx.has(base(p))) fail(`samples.${lang} ${at}: 목차에 ${base(p)} 없음`);
+    };
+    put(S.STAGES[1]);
+    check('1단계');
+    put(S.STAGES[2]);
+    check('2단계');
+    const at2 = new Set([...vault.keys()].map(base));
+    S.QUERY.forEach((q, i) => {
+      if (q.needs && !q.none) fail(`samples.${lang}: QUERY[${i}] needs 인데 none 이 없음`);
+      if (!q.needs) for (const l of links(q.answer || q.a || '')) if (!at2.has(l)) fail(`samples.${lang}: QUERY[${i}] 출처 [[${l}]] 가 그때 없음`);
+    });
+    put(S.STAGES[3]);
+    check('3단계');
+    put(S.LINT.fix);
+    check('청소 뒤', true);
+    put(S.SCHEMA.after);
+    check('규칙 고친 뒤', true);
+  }
+}
+
+// 목차 합치기: 다시 쓴 목차가 사용자가 저장한 답변 줄을 지우지 않는다
+{
+  const cur = '# 목차\n\n## 개념 (concepts)\n- [[가]] — 옛 설명\n- [[지운 것]]\n\n## 답변 (answers)\n- [[내 답]] — 저장함\n';
+  const nxt = '# 목차\n\n## 개념 (concepts)\n- [[가]] — 새 설명\n- [[나]]\n';
+  const m = wikiindex.merge(cur, nxt, (n) => n !== '지운 것');
+  if (!m.includes('새 설명') || m.includes('옛 설명') || !m.includes('[[내 답]]') || m.includes('[[지운 것]]')) fail('wikiindex.merge: ' + m);
+  if (wikiindex.merge(m, m) !== m) fail('wikiindex.merge: 두 번 하면 달라짐');
+}
+
+// 복습 상자
+{
+  const day = (n = 0) => 'D' + n;
+  const a = review.next(null, true, day);
+  const b = review.next(a, true, day);
+  const c = review.next(b, false, day);
+  if (a.due !== 'D1' || b.due !== 'D3' || c.box !== 0 || c.due !== 'D0') fail('review.next ' + JSON.stringify([a, b, c]));
+  const quizzes = ALL.filter((L) => review.quizOf(L)).length;
+  if (quizzes < 8) fail(`퀴즈 있는 레슨이 ${quizzes}개뿐`);
+}
+
+// 바뀐 줄
+{
+  const d = changedOnly(diffLines('a\nb\nc\nd\ne', 'a\nb\nX\nd\ne'));
+  if (d.map((r) => r.type[0] + r.text).join() !== 'sb,dc,aX,sd') fail('diff ' + JSON.stringify(d));
+  if (changedOnly(diffLines('a\n', 'a')).length) fail('diff: 끝 줄바꿈만 다르면 같은 글');
+}
+
+// 코드가 부르는 UI 글이 정말 있는지
+{
+  const fs = require('fs');
+  const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : /\.js$/.test(e.name) ? [path.join(d, e.name)] : []));
+  for (const f of walk(path.join(__dirname, '..', 'src'))) {
+    for (const m of fs.readFileSync(f, 'utf8').matchAll(/T\.t\(\s*'([\w.]+)'\s*[,)]/g)) if (!(m[1] in I18N.UI.ko)) fail(`${path.basename(f)}: i18n 에 ${m[1]} 없음`);
+  }
 }
 
 // 복붙 길 파서

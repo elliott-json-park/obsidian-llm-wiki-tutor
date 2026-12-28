@@ -10,7 +10,7 @@
 // A 에서 만든 것(고양이 · 츄르 노트, "오늘 알게 된 것")을 말할 때는 "옵시디언 사용법 기초 과정에서 만든" 노트라고 밝힌다.
 'use strict';
 const T = require('../templates');
-const { GRAPH_RIBBON } = require('./courseA');
+const { GRAPH_RIBBON, BIG_VAULT } = require('./courseA');
 
 const C_SB = { ko: 'practice:wiki/concepts/개인 위키.md', en: 'practice:wiki/concepts/Personal wiki.md', zh: 'practice:wiki/concepts/个人维基.md' };
 const RAW_README = { ko: 'practice:raw/README.md', en: 'practice:raw/README.md', zh: 'practice:raw/README.md' };
@@ -37,7 +37,7 @@ const B0 = {
       card: {
         title: { ko: 'raw · wiki · AGENTS.md' },
         body: {
-          ko: '1. **raw 폴더**: 사용자가 재료(raw 폴더 속 파일)를 넣는 곳. 메모, 저장한 기사, 회의 기록 같은 걸 여기 넣어. raw 는 "가공하기 전"이라는 뜻이야. 그러니까 **AI 는 raw 폴더 속 파일은 절대 건드리지 않아.** 읽기만 해.\n\n2. **wiki 폴더**: wiki 폴더는 **AI 만 수정할 수 있어.** raw 폴더에 사용자가 넣어 둔 재료(raw 폴더 속 파일)에서 여러 인사이트를 뽑아 AI 가 wiki 폴더에 정리하는 거야. 요약, 개념 정리, 목차가 여기 생겨.\n\n3. **AGENTS.md**: AI 에게 주는 규칙 파일. "재료(raw 폴더 속 파일)를 이렇게 정리해 줘"라는 설명서야. AI 는 일을 시작하기 전에 이 파일부터 읽어.\n\nLLM Wiki 는 이 세 가지가 전부야.',
+          ko: '1. **raw 폴더**: 사용자가 재료(raw 폴더 속 파일)를 넣는 곳. 메모, 저장한 기사, 회의 기록 같은 걸 여기 넣어. raw 는 "가공하기 전"이라는 뜻이야. 그러니까 **AI 는 raw 폴더 속 파일은 절대 건드리지 않아.** 읽기만 해.\n\n2. **wiki 폴더**: **AI 만 고치기로 약속한 곳**이야. 사용자는 읽기만 해. raw 폴더에 사용자가 넣어 둔 재료(raw 폴더 속 파일)에서 여러 인사이트를 뽑아 AI 가 wiki 폴더에 정리하는 거야. 요약, 개념 정리, 목차가 여기 생겨.\n\n3. **AGENTS.md**: AI 에게 주는 규칙 파일. "재료(raw 폴더 속 파일)를 이렇게 정리해 줘"라는 설명서야. AI 는 일을 시작하기 전에 이 파일부터 읽어.\n\nLLM Wiki 는 이 세 가지가 전부야.',
         },
         figure: ROOMS,
         buttons: [{ ko: '만들어 보자' }],
@@ -70,7 +70,7 @@ const B0 = {
     },
     {
       say: {
-        ko: '이제 만들게. 세 가지에 더해서 몇 개를 같이 만들 거야.||raw 폴더 안엔 **README.md**, wiki 폴더 안엔 **index.md** 와 **log.md** 를 넣을 거야.||**README.md** 는 "이 폴더가 뭐 하는 곳인지" 알려 주는 안내 파일이야. raw 폴더를 열면 AI 가 가장 처음 읽게 되는 파일이라서, 관례대로 README(읽어 주세요)라는 이름을 붙여.||index.md 와 log.md 는 조금 뒤에 설명할게.',
+        ko: '이제 만들게. 세 가지에 더해서 몇 개를 같이 만들 거야.||raw 폴더 안엔 **README.md**, wiki 폴더 안엔 **index.md** 와 **log.md** 를 넣을 거야.||**README.md** 는 "이 폴더가 뭐 하는 곳인지" 알려 주는 안내 파일이야. 폴더 안내에는 관례대로 README(읽어 주세요)라는 이름을 붙여. AI 가 일하는 규칙은 AGENTS.md 에, raw 폴더 설명은 여기에 있는 거야.||index.md 와 log.md 는 조금 뒤에 설명할게.',
       },
     },
     {
@@ -105,6 +105,7 @@ const B0 = {
     {
       waitFor: 'fileOpened',
       args: { path: 'practice:AGENTS.md' },
+      task: { ko: 'AGENTS.md 열어 보기' },
       hint: { anchor: 'file:practice:AGENTS.md', say: { ko: '왼쪽 파일 탐색기의 연습 폴더 안에서 AGENTS.md 를 클릭해 봐.' } },
       fallback: { open: 'practice:AGENTS.md' },
     },
@@ -228,6 +229,15 @@ const B2 = {
         ],
       },
     },
+    {
+      quiz: {
+        q: { ko: '재료 하나를 요리(ingest)하면 어떻게 될까?' },
+        choices: [{ ko: 'wiki 에 노트 여러 개가 생기거나 바뀐다' }, { ko: '재료가 wiki 폴더로 옮겨진다' }],
+        answer: 0,
+        fb: { ko: '맞아. 재료(raw 폴더 속 파일)는 그대로 있고, 정리한 노트가 wiki 에 생겨.' },
+        wrong: { ko: '재료(raw 폴더 속 파일)는 raw 폴더에 그대로 있어. AI 는 읽기만 하거든. 다시 골라 봐.' },
+      },
+    },
     { done: true },
   ],
 };
@@ -247,6 +257,7 @@ const B3 = {
     {
       waitFor: 'fileOpened',
       args: { path: C_SB },
+      task: { ko: '"개인 위키" 노트 열기' },
       hint: { anchor: 'folder:practice:wiki/concepts', say: { ko: 'wiki 폴더와 그 안의 개념 폴더(concepts)를 펼치고 "개인 위키"를 클릭해 봐.' } },
       fallback: { open: C_SB },
     },
@@ -313,6 +324,7 @@ const B4 = {
         ko: '점이 몇 개 있고 선도 몇 개 있지? 아직은 단출해.||그래프 뷰는 볼트 전체를 보여 줘서, raw · wiki 말고 다른 노트도 같이 보여. 옵시디언 사용법 기초 과정(A4)에서 만든 고양이, 츄르 노트가 선으로 이어져 있는 것도 보일 거야.||이제 재료(raw 폴더 속 파일)를 하나 더 넣고 요리(ingest)한 다음, 어떻게 바뀌는지 보자.',
       },
     },
+    BIG_VAULT,
     { do: 'unpoint' },
     { say: { ko: '이번 재료(raw 폴더 속 파일)는 "왜 다들 실패하나"라는 글이야.||확인 창이 두 번 뜰 거야. 한 번은 재료(raw 폴더 속 파일) 넣기, 한 번은 요리(ingest). 둘 다 "만들기"를 눌러 줘.' } },
     { replay: 'raw', n: 2, carry: false },
@@ -345,6 +357,15 @@ const B4 = {
         buttons: [{ ko: '알았어' }],
       },
     },
+    {
+      quiz: {
+        q: { ko: '채팅에 파일을 올려 묻는 것과 LLM Wiki 의 가장 큰 차이는?' },
+        choices: [{ ko: '정리한 결과가 노트로 쌓인다' }, { ko: 'AI 가 더 빨리 답한다' }],
+        answer: 0,
+        fb: { ko: '맞아. 새 재료(raw 폴더 속 파일)가 들어올 때마다 옛 노트도 같이 좋아져.' },
+        wrong: { ko: '빠르기 얘기가 아니야. 대화가 끝난 뒤에 무엇이 남는지 떠올려 봐.' },
+      },
+    },
     { done: true },
   ],
 };
@@ -364,7 +385,7 @@ const B5 = {
         ko: '물어보면 AI 는 이 순서로 답해.||1. 먼저 목차(index.md)를 보고,||2. 질문과 관련된 노트를 열어 읽은 다음,||3. 답 끝에 **어느 노트를 보고 답했는지(출처)**를 달아.||출처가 있으니까, 답이 맞는지 원래 노트를 열어서 확인할 수 있어.',
       },
     },
-    { say: { ko: '지금은 연습이라 질문 세 개에 대한 답을 raw 폴더의 재료를 바탕으로 미리 기록해 뒀어. 하나씩 눌러 보고, 다 봤으면 "넘어가기" 버튼을 눌러 줘.||마음에 드는 답이 있으면 "위키에 저장"도 눌러 봐.' } },
+    { say: { ko: '지금은 연습이라 질문 세 개에 대한 답을 raw 폴더의 재료를 바탕으로 미리 기록해 뒀어. 하나씩 눌러 보고, 다 봤으면 맨 아래 버튼을 눌러 줘.||세 질문 중 하나는 위키가 아직 모르는 거야. 그럴 때 AI 가 어떻게 답하는지도 봐.||마음에 드는 답이 있으면 "위키에 저장"도 눌러 봐.' } },
     { replay: 'query' },
     {
       say: {
@@ -378,6 +399,15 @@ const B5 = {
           ko: '1. **어디를 보라고 말해 줘.** 예: "raw 폴더에 있는 지난주 기록을 읽고"\n2. **답의 모양을 정해 줘.** 예: "표로 정리해 줘", "체크리스트로 만들어 줘"\n3. **"기록에 없으면 없다고 말해 줘"를 붙여.** 이 한 줄이 있으면 AI 가 없는 내용을 지어내는 걸 크게 줄일 수 있어.',
         },
         buttons: [{ ko: '알았어' }],
+      },
+    },
+    {
+      quiz: {
+        q: { ko: 'AI 가 "위키에 없어"라고 답하면 어떻게 할까?' },
+        choices: [{ ko: '그 내용이 담긴 재료를 넣고 요리한다' }, { ko: 'AI 에게 아는 대로 채워 달라고 한다' }],
+        answer: 0,
+        fb: { ko: '맞아. 위키에 없다는 건 재료(raw 폴더 속 파일)가 없다는 뜻이야. 넣고 요리(ingest)하면 그때부터 답할 수 있어.' },
+        wrong: { ko: '근거 없는 내용이 위키에 섞이면, 나중에 뭐가 네 기록인지 알 수 없게 돼. 다시 골라 봐.' },
       },
     },
     { done: true },
@@ -398,7 +428,7 @@ const B6 = {
     ko: '이번 시간엔 재료(raw 폴더 속 파일)를 하나 더 요리(ingest)한 다음, 노트가 쌓이면 생기는 문제를 AI 가 찾아 알려 주고, 사용자가 좋다고 하면 고치는 작업(lint)을 볼 거야.',
   },
   steps: [
-    { say: { ko: '재료(raw 폴더 속 파일)를 하나 더 넣고 요리(ingest)해 보자. 이번 건 "AI 한테 시키는 법"에 대한 글이야.||이번에도 확인 창이 두 번 뜰 거야. 재료(raw 폴더 속 파일) 넣기 한 번, 요리(ingest) 한 번. 둘 다 "만들기"를 눌러 줘.' } },
+    { say: { ko: '재료(raw 폴더 속 파일)를 하나 더 넣고 요리(ingest)해 보자. 이번 건 "AI 한테 시키는 법"에 대한 글이야. 지난 시간에 위키가 "없어"라고 했던 바로 그 내용이지.||이번에도 확인 창이 두 번 뜰 거야. 재료(raw 폴더 속 파일) 넣기 한 번, 요리(ingest) 한 번. 둘 다 "만들기"를 눌러 줘.' } },
     { replay: 'raw', n: 3, carry: false },
     { replay: 'ingest', stage: 3 },
     { waitFor: 'fileCountIn', args: { path: 'practice:wiki/concepts', min: 7 }, hint: { say: { ko: '확인 창에서 "만들기"를 눌러 줘.' } } },
@@ -458,13 +488,32 @@ const B7 = {
         q: { ko: 'AI 가 노트 쓰는 방식을 바꾸고 싶으면?' },
         choices: [{ ko: 'AGENTS.md 에 규칙을 적는다' }, { ko: '노트를 하나씩 직접 고친다' }],
         answer: 0,
-        fb: { ko: '맞아. 규칙 한 줄이 모든 노트에 적용돼.' },
+        fb: { ko: '맞아. 새 노트엔 바로 적용되고, 있던 노트는 "다시 정리해 줘" 하면 돼.' },
         wrong: { ko: 'wiki 노트는 AI 만 고치는 거고, 하나씩 고치다 보면 금방 지쳐. 다시 골라 봐.' },
       },
     },
     { done: true },
   ],
 };
+
+// 실제 AI 로 요리 한 번. 졸업한 뒤 "내 위키"의 요리하기도 이 단계를 그대로 돈다 (core/realmode.js cook)
+// 복붙으로 하면 real: 'ingest' 안에서 다 끝나서(vars.ingestDone) 기다리지 않는다
+const COOK = [
+  { real: 'ingest' },
+  { do: 'mood', mood: 'wait', skipIf: 'ingestDone' },
+  {
+    waitFor: 'filesTouched',
+    args: { path: 'practice:wiki', since: '$ingestAt' },
+    skipIf: 'ingestDone',
+    task: { ko: 'AI 가 wiki 에 노트를 쓸 때까지 기다리기' },
+    hint: { anchor: 'folder:practice:wiki', say: { ko: 'AI 가 다 쓰면 wiki 폴더에 새 노트가 생기거나 있던 노트가 바뀌어. 아직이면 AI 창을 한번 확인해 봐.' } },
+    helpAsk: { ko: 'AI 가 아직이야? 막힌 데가 있으면 같이 풀어 보자.' },
+    helpLabel: { ko: '막혔어' },
+    fallback: { real: 'rescue' },
+  },
+  { do: 'mood', mood: 'idle' },
+  { real: 'settle' },
+];
 
 const B8 = {
   id: 'B8',
@@ -485,7 +534,7 @@ const B8 = {
       card: {
         title: { ko: '재료 하나 넣기' },
         body: {
-          ko: 'raw 폴더에 **네 글 하나**를 넣어 줘. 이게 네 첫 재료(raw 폴더 속 파일)야. 방법은 편한 걸로 골라.\n\n1. 볼트에 있는 네 노트 하나를 파일 탐색기에서 raw 폴더 위로 끌어다 놓기 (원래 있던 자리에선 옮겨져). 옵시디언 사용법 기초 과정(A1)에서 만든 "오늘 알게 된 것" 노트도 좋아.\n2. raw 폴더를 오른쪽 클릭해서 새 노트를 만들고, 오늘 있었던 일 세 줄 기록하기\n3. Web Clipper 로 기사 하나 저장하기\n\n고르기 어려우면 그냥 기다려. 조금 있다가 내가 연습용 재료(raw 폴더 속 파일)를 대신 넣어 줄지 물어볼게.',
+          ko: 'raw 폴더에 **네 글 하나**를 넣어 줘. 이게 네 첫 재료(raw 폴더 속 파일)야. 방법은 편한 걸로 골라.\n\n1. 볼트에 있는 네 노트 하나를 파일 탐색기에서 raw 폴더 위로 끌어다 놓기 (원래 있던 자리에선 옮겨져). 옵시디언 사용법 기초 과정(A1)에서 만든 "오늘 알게 된 것" 노트도 좋아.\n2. raw 폴더를 오른쪽 클릭해서 새 노트를 만들고, 오늘 있었던 일 세 줄 기록하기\n3. Web Clipper 로 기사 하나 저장하기\n\n고르기 어려우면 "지금 할 일" 칸의 **대신 해 줘**를 눌러. 연습용 재료(raw 폴더 속 파일)를 내가 넣어 줄게.',
         },
         buttons: [{ ko: '알았어' }],
       },
@@ -493,8 +542,9 @@ const B8 = {
     { do: 'point', anchor: 'folder:practice:raw', label: { ko: 'raw 폴더' } },
     { do: 'mood', mood: 'wait' },
     {
-      waitFor: 'fileCountIn',
-      args: { path: 'practice:raw', min: 5 },
+      waitFor: 'freshRaw',
+      args: {},
+      task: { ko: 'raw 폴더에 네 글 하나 넣기' },
       hint: { anchor: 'folder:practice:raw', say: { ko: '노트 하나를 파일 탐색기에서 이 raw 폴더 위로 끌어다 놓으면 돼.' } },
       fallback: {
         write: {
@@ -507,14 +557,7 @@ const B8 = {
     },
     { do: 'unpoint' },
     { do: 'mood', mood: 'idle' },
-    { real: 'ingest' },
-    { do: 'mood', mood: 'wait' },
-    {
-      waitFor: 'newFileUnder',
-      args: { path: 'practice:wiki', since: '$ingestAt' },
-      hint: { anchor: 'folder:practice:wiki', say: { ko: 'AI 가 다 쓰면 wiki 폴더에 새 노트가 생겨. 아직이면 AI 창을 한번 확인해 봐.' } },
-    },
-    { do: 'mood', mood: 'idle' },
+    ...COOK,
     { do: 'act', motion: 'tgradcap', ms: 2300 },
     { say: { ko: '네 재료(raw 폴더 속 파일)로, 네 AI 가 만든 첫 노트가 생겼어. 수료 축하해!' }, kind: 'cheer' },
     {
@@ -531,7 +574,7 @@ const B8 = {
       card: {
         title: { ko: '다음에 쓸 도구' },
         body: {
-          ko: '이 연습 폴더를 그대로 계속 써도 되고, 더 본격적인 도구로 옮겨 가도 돼.\n\n1. **Karpathy LLM Wiki 플러그인**: 카파시의 LLM Wiki 아이디어를 구현한 커뮤니티 플러그인이야. 이름에 카파시가 들어가지만 카파시가 직접 만든 건 아니야. 옵시디언 설정의 커뮤니티 플러그인에서 설치할 수 있어. 위키 폴더를 이 연습 폴더의 `wiki` 로 지정하면 지금까지 만든 노트에 이어서 쓸 수 있어.\n2. **클로드 데스크톱 앱**: 볼트 폴더를 연결해 두면 "ingest 해 줘" 한마디로 요리(ingest)할 수 있어.\n\n나는 화면 아래에 계속 있을게. 가끔 "오늘 세 줄 기록했어?" 하고 물어볼 거야.',
+          ko: '이 연습 폴더를 그대로 계속 써도 되고, 더 본격적인 도구로 옮겨 가도 돼.\n\n1. **Karpathy LLM Wiki 플러그인**: 카파시의 LLM Wiki 아이디어를 구현한 커뮤니티 플러그인이야. 이름에 카파시가 들어가지만 카파시가 직접 만든 건 아니야. 옵시디언 설정의 커뮤니티 플러그인에서 설치할 수 있어. 위키 폴더를 이 연습 폴더의 `wiki` 로 지정하면 지금까지 만든 노트에 이어서 쓸 수 있어.\n2. **클로드 데스크톱 앱**: 볼트 폴더를 연결해 두면 "ingest 해 줘" 한마디로 요리(ingest)할 수 있어.\n\n어떤 길로 가든, 진행 지도의 **내 위키** 칸에서 요리하기 · 물어보기 · 청소를 바로 시작할 수 있어.\n\n나는 화면 아래에 계속 있을게. 가끔 "오늘 세 줄 기록했어?" 하고 물어볼 거야.',
         },
         buttons: [{ ko: '고마워' }],
       },
@@ -546,4 +589,4 @@ const B8 = {
   ],
 };
 
-module.exports = { B0, B1, B2, B3, B4, B5, B6, B7, B8, COURSE_B: [B0, B1, B2, B3, B4, B5, B6, B7, B8] };
+module.exports = { COOK, B0, B1, B2, B3, B4, B5, B6, B7, B8, COURSE_B: [B0, B1, B2, B3, B4, B5, B6, B7, B8] };

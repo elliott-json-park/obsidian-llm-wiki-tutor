@@ -1,28 +1,26 @@
-// "수업 처음부터": 수업만 처음부터 / 노트까지 초기화 / 취소
+// 고르는 창 둘: "수업 처음부터"(수업만 / 노트까지 / 취소) 와 예 · 아니요 한 번
 const { Modal } = require('obsidian');
 
-class RestartModal extends Modal {
-  constructor(app, T, root, resolve) {
+class ChoiceModal extends Modal {
+  // choices = [{ value, label, desc?, cls? }]. 닫으면 null
+  constructor(app, title, body, choices, resolve) {
     super(app);
-    this.T = T;
-    this.root = root;
-    this.resolve = resolve;
-    this.answered = false;
+    Object.assign(this, { title, body, choices, resolve, answered: false });
   }
 
   onOpen() {
-    const { contentEl, T } = this;
+    const { contentEl } = this;
     contentEl.addClass('lwt-restart');
-    contentEl.createEl('h3', { text: T.t('restart.title') });
-    contentEl.createEl('p', { text: T.t('restart.body', { root: this.root }) });
-    const btns = contentEl.createDiv({ cls: 'lwt-preview-buttons' });
-    const only = btns.createEl('button', { cls: 'mod-cta', text: T.t('restart.lessonsOnly') });
-    const wipe = btns.createEl('button', { cls: 'mod-warning', text: T.t('restart.wipeNotes') });
-    const no = btns.createEl('button', { text: T.t('preview.cancel') });
-    only.addEventListener('click', () => this.answer('lessons'));
-    wipe.addEventListener('click', () => this.answer('wipe'));
-    no.addEventListener('click', () => this.answer(null));
-    setTimeout(() => only.focus(), 0);
+    contentEl.createEl('h3', { text: this.title });
+    if (this.body) contentEl.createEl('p', { text: this.body });
+    const rich = this.choices.some((c) => c.desc);
+    const box = contentEl.createDiv({ cls: rich ? 'lwt-choices' : 'lwt-preview-buttons' });
+    for (const c of this.choices) {
+      const b = box.createEl('button', { cls: c.cls || '' });
+      b.createDiv({ cls: 'lwt-choice-label', text: c.label });
+      if (c.desc) b.createDiv({ cls: 'lwt-choice-desc', text: c.desc });
+      b.addEventListener('click', () => this.answer(c.value));
+    }
   }
 
   answer(v) {
@@ -38,8 +36,15 @@ class RestartModal extends Modal {
   }
 }
 
-function askRestart(app, T, root) {
-  return new Promise((resolve) => new RestartModal(app, T, root, resolve).open());
-}
+const choose = (app, title, body, choices) => new Promise((resolve) => new ChoiceModal(app, title, body, choices, resolve).open());
 
-module.exports = { askRestart };
+const askRestart = (app, T, root) =>
+  choose(app, T.t('restart.title'), '', [
+    { value: 'lessons', label: T.t('restart.lessonsOnly'), desc: T.t('restart.lessonsOnlyDesc') },
+    { value: 'wipe', label: T.t('restart.wipeNotes'), desc: T.t('restart.wipeNotesDesc', { root }), cls: 'is-danger' },
+    { value: null, label: T.t('preview.cancel') },
+  ]);
+
+const askYes = async (app, T, title, body, yes) => (await choose(app, title, body, [{ value: true, label: yes, cls: 'mod-cta' }, { value: null, label: T.t('preview.cancel') }])) === true;
+
+module.exports = { askRestart, askYes };

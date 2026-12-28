@@ -13,6 +13,10 @@ const DEFAULT_SETTINGS = {
 const DEFAULT_STATE = {
   catX: null, // 마지막으로 둔 자리 (무대 x)
   progress: null, // 레슨 진행 (core/engine.js) — 아직 없음
+  aiMode: null, // 실제 AI 를 쓰는 방식 'folder' | 'paste' (core/realmode.js)
+  graduated: false, // 한 번이라도 수료했나 (수업을 처음부터 다시 들어도 내 위키 · 습관 코치는 남는다)
+  root: null, // 연습 폴더 이름 · 노트 언어. 처음 만들 때 굳힌다 (core/practice.js)
+  contentLang: null,
   notes: null, // 필기 노트 { lessonId, lines } (plugin/notes.js)
 };
 

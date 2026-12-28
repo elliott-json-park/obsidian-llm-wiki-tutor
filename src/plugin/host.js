@@ -14,6 +14,7 @@ class TutorHost {
     this.stage = null;
     this.pending = new Map(); // id → resolve
     this.seq = 0;
+    this.onTask = null; // 지금 할 일 칸의 버튼을 기다리는 쪽 (core/engine.js runWait)
   }
 
   get T() {
@@ -26,8 +27,14 @@ class TutorHost {
 
   detachPet() {
     this.pet = null;
-    for (const r of this.pending.values()) r(null);
+    this.release();
+  }
+
+  // 기다리던 대답을 전부 null 로 끝낸다 (수업이 멈췄다)
+  release() {
+    const all = [...this.pending.values()];
     this.pending.clear();
+    for (const r of all) r(null);
   }
 
   destroy() {
@@ -97,6 +104,12 @@ class TutorHost {
       case 'pet:arrived':
         this.resolve(a[0], true);
         break;
+      case 'pet:task-button':
+        if (this.onTask) this.onTask(a[0]);
+        break;
+      case 'pet:note':
+        this.plugin.openWikiNote(a[0]);
+        break;
       case 'pet:open':
         this.plugin.onOpen();
         break;
@@ -151,6 +164,23 @@ class TutorHost {
 
   clearBubbles() {
     this.send('pet:bubble-clear');
+  }
+
+  // 말풍선 · 카드를 전부 치운다. 기다리던 쪽은 null 을 받는다
+  clearScreen() {
+    this.send('pet:bubble-clear');
+    this.send('pet:card-clear');
+    this.release();
+  }
+
+  // 지금 할 일 칸. null 이면 치운다
+  task(t) {
+    if (!t) this.onTask = null;
+    this.send('pet:task', t);
+  }
+
+  nav(dir) {
+    this.send('pet:nav', dir);
   }
 
   locate(anchor, quiet = false) {

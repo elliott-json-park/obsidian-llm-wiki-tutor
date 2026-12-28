@@ -4,7 +4,7 @@
 //  'folder:<경로>' 'file:<경로>' : 파일 탐색기의 그 줄 (접혀 있으면 부모를 펼친다)
 //  'graph'                       : 열린 그래프 뷰
 //  'editor'                      : 지금 편집 중인 노트
-//  'ribbon:<aria-label>'         : 왼쪽 리본 아이콘
+//  'ribbon:<aria-label>|<…>'     : 왼쪽 리본 아이콘 (언어마다 다른 이름을 '|' 로)
 //  'statusbar'                   : 상태 표시줄
 //  'sel:<css 선택자>'            : 아무 요소
 //  'x:<숫자>' 또는 숫자          : 무대 x 좌표 그대로
@@ -90,7 +90,8 @@ async function locate(app, stage, anchor, quiet = false) {
       break;
     }
     case 'ribbon':
-      el = document.querySelector(`.side-dock-ribbon-action[aria-label="${CSS.escape(arg)}"]`);
+      // 이름을 '|' 로 여럿 적을 수 있다 (옵시디언 화면 언어마다 이름이 다르다)
+      for (const name of arg.split('|')) el = el || document.querySelector(`.side-dock-ribbon-action[aria-label="${CSS.escape(name)}"]`);
       break;
     case 'statusbar':
       el = document.querySelector('.status-bar');

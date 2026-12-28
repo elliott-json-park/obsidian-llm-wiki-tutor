@@ -10,15 +10,55 @@ class Practice {
     this.app = plugin.app;
   }
 
+  // 연습 폴더 이름. 한번 만들면 그 이름으로 굳힌다 — 기본 이름은 언어마다 달라서, 굳히지 않으면
+  // 수업 중에 언어를 바꾸는 순간 다른 폴더를 찾다가 수업이 멈춘다
   root() {
     const s = this.plugin.settings;
-    return (s.practiceFolder || DEFAULT_ROOT[s.language] || DEFAULT_ROOT.ko).replace(/\/+$/, '');
+    const st = this.plugin.state;
+    return (s.practiceFolder || (st && st.root) || DEFAULT_ROOT[s.language] || DEFAULT_ROOT.ko).replace(/\/+$/, '');
+  }
+
+  // 노트 이름 · 내용의 언어. 폴더를 만들 때의 언어로 굳힌다 (고양이 말의 언어는 설정을 바로 따른다)
+  lang() {
+    return this.plugin.state.contentLang || this.plugin.settings.language;
+  }
+
+  pin() {
+    const st = this.plugin.state;
+    if (!st.root) st.root = this.root();
+    if (!st.contentLang) st.contentLang = this.plugin.settings.language;
+  }
+
+  unpin() {
+    this.plugin.state.root = null;
+    this.plugin.state.contentLang = null;
+  }
+
+  // 설정에서 이름을 바꿨다: 이미 만든 폴더도 같이 옮긴다. 그 이름의 폴더가 이미 있으면 false
+  async rename(name) {
+    const { vault, fileManager } = this.app;
+    const from = this.root();
+    const st = this.plugin.state;
+    const to = name || DEFAULT_ROOT[this.lang()] || DEFAULT_ROOT.ko;
+    if (to !== from) {
+      const old = vault.getAbstractFileByPath(from);
+      if (old && vault.getAbstractFileByPath(to)) return false;
+      if (old) await fileManager.renameFile(old, to);
+      const move = (p) => (p === from || p.startsWith(from + '/') ? to + p.slice(from.length) : p);
+      for (const s of Object.values(st.snapshots || {})) {
+        s.created = (s.created || []).map(move);
+        for (const x of [...(s.appended || []), ...(s.replaced || [])]) x.path = move(x.path);
+      }
+      if (st.root) st.root = to;
+    }
+    this.plugin.settings.practiceFolder = name || null;
+    return true;
   }
 
   // 경로. { ko, en } 꼴이면 지금 언어 것을 고른다 (엔진을 거치지 않고 바로 올 때도 있다 — waitFor 의 fallback 쓰기)
   resolve(p) {
     if (p && typeof p === 'object') {
-      const lang = this.plugin.settings.language;
+      const lang = this.lang();
       p = p[lang] != null ? p[lang] : p.ko;
     }
     if (typeof p !== 'string') return p;
@@ -64,6 +104,7 @@ class Practice {
     const { vault, workspace } = this.app;
     const path = this.resolve(w.path);
     if (!this.inside(path)) throw new Error('practice: write outside practice folder ' + path);
+    this.pin();
     const snap = this.snapshot(lessonId);
     const exists = () => vault.getAbstractFileByPath(path);
     switch (w.op) {
@@ -106,7 +147,9 @@ class Practice {
       case 'append': {
         const f = exists();
         if (!f || Array.isArray(f.children)) throw new Error('practice: no note to append ' + path);
-        const t = w.content ? text(w.content) : '';
+        let t = w.content ? text(w.content) : '';
+        // 노트가 빈 목록 점으로 끝나 있으면 그 점부터 채운다 (빈 점이 하나 남지 않게)
+        if (/(^|\n)[-*] $/.test(await vault.read(f))) t = t.replace(/^\n*[-*] /, '');
         await vault.append(f, t);
         snap.appended.push({ path, text: t });
         return path;
@@ -130,7 +173,12 @@ class Practice {
   async wipe() {
     const { vault } = this.app;
     const root = vault.getAbstractFileByPath(this.root());
-    if (!root) return 0;
+    this.plugin.state.snapshots = {};
+    this.plugin.state.ingested = [];
+    if (!root) {
+      this.unpin();
+      return 0;
+    }
     const files = vault.getAllLoadedFiles().filter((f) => this.inside(f.path) && f.path !== this.root());
     // 깊은 것부터 (파일 → 폴더)
     files.sort((a, b) => b.path.length - a.path.length);
@@ -145,8 +193,7 @@ class Practice {
       await this.app.fileManager.trashFile(again);
       n++;
     }
-    this.plugin.state.snapshots = {};
-    this.plugin.state.ingested = [];
+    this.unpin();
     return n;
   }
 
@@ -176,9 +223,13 @@ class Practice {
       if (!this.inside(path)) continue;
       const f = vault.getAbstractFileByPath(path);
       if (!f) continue;
+      // 폴더 안에 사용자가 넣은 것이 남아 있으면 폴더는 두고 간다
+      if (Array.isArray(f.children) && f.children.length) continue;
       await this.app.fileManager.trashFile(f);
       n++;
     }
+    // 이 레슨에서 요리한 재료는 다시 "아직 요리 안 함"으로
+    if (snap.ingested) st.ingested = (st.ingested || []).filter((r) => !snap.ingested.includes(r));
     delete st.snapshots[lessonId];
     return n;
   }

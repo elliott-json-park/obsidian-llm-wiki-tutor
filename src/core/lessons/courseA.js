@@ -30,7 +30,19 @@ const NOTE_TODAY_ROW = { ko: 'file:practice:오늘 알게 된 것.md', en: 'file
 const NOTE_PAD = { ko: 'practice:연습장.md', en: 'practice:Scratchpad.md', zh: 'practice:练习本.md' };
 const NOTE_A = { ko: 'practice:고양이.md', en: 'practice:Cat.md', zh: 'practice:猫.md' };
 const NOTE_B = { ko: 'practice:츄르.md', en: 'practice:Churu.md', zh: 'practice:猫条.md' };
-const GRAPH_RIBBON = { ko: 'ribbon:그래프 뷰 열기', en: 'ribbon:Open graph view', zh: 'ribbon:查看关系图谱' };
+// 옵시디언 화면 언어는 수업 언어와 다를 수 있어서 이름을 다 적는다 (plugin/anchors.js 가 있는 것을 고른다)
+const GRAPH_RIBBON = 'ribbon:그래프 뷰 열기|Open graph view|查看关系图谱';
+// 원래 노트가 많은 볼트에서는 그래프 뷰가 빽빽하다 (vars.bigVault 는 엔진이 레슨을 시작할 때 정한다)
+const BIG_VAULT = {
+  if: 'bigVault',
+  eq: true,
+  then: [
+    {
+      say: { ko: '노트가 많아서 점이 빽빽하지? 연습 폴더만 볼 수도 있어.||그래프 뷰 오른쪽 위의 톱니바퀴를 누르고, **필터** 칸의 검색창에 `path:"{root}"` 라고 쓰면 돼. 지우면 다시 전부 보여.' },
+    },
+  ],
+  else: [],
+};
 // 옵시디언 화면 둘러보기에서 가리키는 자리
 // 넓은 칸은 host.markerFor 가 깜빡이는 테두리 상자로 감싼다
 const EXPLORER = 'sel:.workspace-leaf-content[data-type="file-explorer"]';
@@ -50,21 +62,28 @@ const A0 = {
     { do: 'mood', mood: 'idle' },
     { say: { ko: '안녕! 나는 이 수업을 맡은 고양이야.||이름은 아직 없어. 같이 하다가 좋은 이름이 떠오르면 지어 줘.' } },
     {
-      say: { ko: '"AI 가 알아서 정리해 주는 위키" 얘기 듣고 왔지?' },
-      choices: [{ ko: '응, SNS 에서 봤어' }, { ko: '그냥 궁금해서' }],
-      as: 'sawSB',
-    },
-    {
-      if: 'sawSB',
-      eq: 0,
-      then: [{ say: { ko: '나도 그거 보고 해 보고 싶었는데, 막상 어디서부터 해야 할지 모르겠더라.||그래서 처음부터 하나씩 같이 해 보려고.' } }],
-      else: [{ say: { ko: '궁금해서 왔으면 충분해.||처음부터 하나씩 같이 해 보자.' } }],
+      say: {
+        ko: '말풍선 보는 법부터 알려 줄게.||내 말은 네가 넘기기 전까지 그대로 있어. 다 읽었으면 말풍선을 한 번 누르면 다음 말로 넘어가.||지나간 말을 다시 보고 싶으면 왼쪽 아래 "← 이전"을 누르면 돼. 지금 한번 눌러 봐도 좋아.||직접 해 볼 게 있으면 내 머리 위에 **"지금 할 일"** 칸이 떠. 막히면 거기서 힌트를 보거나 "대신 해 줘"를 누르면 돼.',
+      },
     },
     { say: { ko: '수업은 두 부분이야.||앞부분(A)은 옵시디언 기본 사용법이고, 뒷부분(B)은 AI 가 정리해 주는 위키를 실제로 만들어 보는 거야. 레슨 하나는 5분 안팎이야.' } },
     {
-      say: {
-        ko: '말풍선 보는 법부터 알려 줄게.||내 말은 네가 넘기기 전까지 그대로 있어. 다 읽었으면 말풍선을 한 번 누르면 다음 말로 넘어가.||지나간 말을 다시 보고 싶으면 왼쪽 아래 "← 이전"을 누르면 돼. 지금 한번 눌러 봐도 좋아.',
-      },
+      say: { ko: '옵시디언은 써 본 적 있어?' },
+      choices: [{ ko: '처음이야' }, { ko: '써 봤어' }],
+      as: 'usedObsidian',
+    },
+    {
+      if: 'usedObsidian',
+      eq: 1,
+      then: [
+        {
+          say: { ko: '그럼 앞부분(A)은 건너뛰어도 돼. 노트, 마크다운, 링크, 그래프 뷰를 다루는 부분이야.||건너뛰면 뒷부분에서 쓸 연습 노트 몇 개만 내가 만들어 둘게. 바로 위키 만들기로 갈까?' },
+          choices: [{ ko: '위키로 바로 갈래' }, { ko: '기초부터 볼래' }],
+          as: 'skipBasics',
+        },
+        { if: 'skipBasics', eq: 0, then: [{ skipCourse: 'A' }], else: [] },
+      ],
+      else: [{ say: { ko: '괜찮아. 처음부터 하나씩 같이 해 보자.' } }],
     },
     { say: { ko: '이제 옵시디언 화면을 같이 둘러보자. 처음엔 세 군데만 알면 돼. 하나씩 깜빡이는 테두리로 짚어 줄게.' } },
     { command: 'file-explorer:open', ms: 600 },
@@ -96,7 +115,7 @@ const A0 = {
     },
     { say: { ko: '이제 연습할 폴더를 만들자.||볼트 안에 폴더를 하나 새로 만들고, 수업에서 하는 건 전부 그 안에서만 해. 네가 원래 갖고 있던 노트는 건드리지 않아.' } },
     {
-      say: { ko: '"{root}" 라는 폴더를 만들어도 될까?' },
+      say: { ko: '이제 "{root}" 폴더를 만들어도 될까?' },
       choices: [{ ko: '응, 만들어' }, { ko: '잠깐만' }],
       as: 'okFolder',
     },
@@ -182,7 +201,7 @@ const A1 = {
         body: {
           ko: 'AI 가 관리해 주는 개인 위키를 **LLM Wiki** 라고 해. LLM 은 ChatGPT 나 클로드 같은 AI 를 가리키는 말이야. 2026년 4월에 AI 연구자 **안드레 카파시(Andrej Karpathy)**가 이 방법을 글로 소개하면서 널리 알려졌어.\n\n카파시 글의 핵심은 **정리한 결과가 쌓인다**는 거야. AI 가 질문에 답하고 끝나는 게 아니라, 정리한 내용을 위키에 노트로 남기고 새 글이 들어올 때마다 고쳐 나가. 사람이 하다 지치던 관리를 AI 가 맡는 거지.\n\n여기에 이 수업이 하나 덧붙이고 싶은 게 있어. 위키가 쓸모 있으려면 **AI 가 읽을 거리**가 있어야 해. 사용자가 평소에 어떤 식으로 일하는지, 어떤 일을 왜 그렇게 정했는지 같은 **사용자의 일과 맥락에 대한 기록**이 쌓여야 AI 가 사용자에게 맞는 답을 줄 수 있어. AI 답이 뻔하게 느껴지는 건 대개 읽을 기록이 없어서야.',
         },
-        figure: { kind: 'roles', labels: { ko: ['사용자', '글을 넣고, 읽는다', 'AI', '분류 · 연결 · 요약'] } },
+        figure: { kind: 'roles', labels: { ko: ['사용자', '재료 고르기 · 질문하기', 'AI', '분류 · 연결 · 요약'] } },
         buttons: [{ ko: '알았어' }],
       },
     },
@@ -234,6 +253,7 @@ const A1 = {
     {
       waitFor: 'linesWritten',
       args: { path: NOTE_TODAY, min: 3 },
+      task: { ko: '"오늘 알게 된 것" 노트에 세 줄 적기' },
       hint: { anchor: 'editor', say: { ko: '가운데 노트를 클릭하고 한 줄에 하나씩 적으면 돼. 세 줄이 되면 내가 알아챌게.' } },
       fallback: {
         write: {
@@ -272,7 +292,7 @@ const A2 = {
   minutes: 5,
   title: { ko: '옵시디언 노트는 그냥 파일이다' },
   intro: {
-    ko: '이번 시간엔 옵시디언이 어떤 앱인지 알아보고, 아까 쓴 노트가 네 컴퓨터에 진짜 파일로 저장돼 있는지 윈도우 폴더 창에서 직접 확인해 볼 거야.',
+    ko: '이번 시간엔 옵시디언이 어떤 앱인지 알아보고, 아까 쓴 노트가 네 컴퓨터에 진짜 파일로 저장돼 있는지 {folderWindow}에서 직접 확인해 볼 거야.',
   },
   steps: [
     { say: { ko: '옵시디언이 어떤 앱인지부터 말해 줄게.||옵시디언은 컴퓨터에 있는 폴더 하나를 열어서, 그 안의 글 파일을 보기 좋게 보여 주고 고칠 수 있게 해 주는 앱이야.' } },
@@ -285,7 +305,7 @@ const A2 = {
         buttons: [{ ko: '정말?' }],
       },
     },
-    { say: { ko: '직접 확인해 보자. 아까 쓴 "오늘 알게 된 것" 노트를 윈도우 폴더 창에서 열어 볼게.' } },
+    { say: { ko: '직접 확인해 보자. 아까 쓴 "오늘 알게 된 것" 노트를 {folderWindow}에서 열어 볼게.' } },
     { do: 'point', anchor: NOTE_TODAY_ROW, label: { ko: '오늘 알게 된 것' } },
     {
       say: {
@@ -297,7 +317,7 @@ const A2 = {
     { do: 'mood', mood: 'wait' },
     {
       say: {
-        ko: '윈도우 폴더 창이 하나 떴지? 그 안에 "오늘 알게 된 것.md" 파일이 있을 거야.||그 파일이 방금 네가 옵시디언에서 쓴 노트야. 확인했으면 옵시디언으로 돌아와서 눌러 줘.',
+        ko: '{folderWindow}이 하나 떴지? 그 안에 "오늘 알게 된 것.md" 파일이 있을 거야.||그 파일이 방금 네가 옵시디언에서 쓴 노트야. 확인했으면 옵시디언으로 돌아와서 눌러 줘.',
       },
       choices: [{ ko: '봤어' }, { ko: '창이 안 떴어' }],
       as: 'sawFile',
@@ -316,7 +336,7 @@ const A2 = {
         choices: [{ ko: '컴퓨터 폴더 안의 파일 하나' }, { ko: '옵시디언 서버에 올라간 글' }],
         answer: 0,
         fb: { ko: '맞아. 그래서 사용자 것이고, AI 도 읽을 수 있어.' },
-        wrong: { ko: '옵시디언엔 서버가 없어. 방금 윈도우 폴더 창에서 파일을 봤잖아. 다시 골라 봐.' },
+        wrong: { ko: '옵시디언엔 서버가 없어. 방금 {folderWindow}에서 파일을 봤잖아. 다시 골라 봐.' },
       },
     },
     { done: true },
@@ -352,6 +372,7 @@ const A3 = {
     {
       waitFor: 'fileHasText',
       args: { path: NOTE_PAD, pattern: '^#+ \\S' },
+      task: { ko: '연습장에 "# 제목" 한 줄 쓰기' },
       hint: { anchor: 'editor', say: { ko: '연습장 노트를 클릭하고 맨 앞에 `# 오늘` 처럼 쳐 봐. # 다음에 한 칸 띄우는 걸 잊지 마.' } },
       fallback: { write: { op: 'append', path: NOTE_PAD, content: { ko: '# 오늘\n' } }, preview: false },
     },
@@ -364,6 +385,7 @@ const A3 = {
     {
       waitFor: 'fileHasText',
       args: { path: NOTE_PAD, pattern: '^- \\S' },
+      task: { ko: '연습장에 "- 목록" 한 줄 쓰기' },
       hint: { anchor: 'editor', say: { ko: '새 줄 맨 앞에 `- 할 일` 처럼 쳐 봐. 빼기 기호 다음에 한 칸.' } },
       fallback: { write: { op: 'append', path: NOTE_PAD, content: { ko: '- 세 줄 적기\n' } }, preview: false },
     },
@@ -375,6 +397,7 @@ const A3 = {
     {
       waitFor: 'fileHasText',
       args: { path: NOTE_PAD, pattern: '\\*\\*[^*\\n]+\\*\\*' },
+      task: { ko: '아무 단어나 별표 두 개로 감싸기' },
       hint: { anchor: 'editor', say: { ko: '`**중요**` 처럼 단어 앞뒤에 별표를 두 개씩 붙이면 돼.' } },
       fallback: { write: { op: 'append', path: NOTE_PAD, content: { ko: '**중요**\n' } }, preview: false },
     },
@@ -436,6 +459,7 @@ const A4 = {
     {
       waitFor: 'linkBetween',
       args: { from: NOTE_A, to: NOTE_B },
+      task: { ko: '고양이 노트에 [[츄르]] 링크 걸기' },
       hint: { anchor: 'editor', say: { ko: '고양이 노트 아래쪽에 `[[츄르]]`. 이름을 대괄호 두 개로 감싸면 돼.' } },
       fallback: { write: { op: 'append', path: NOTE_A, content: { ko: '관련: [[츄르]]\n' } }, preview: false },
     },
@@ -462,6 +486,7 @@ const A4 = {
         ko: '가운데에 그래프 뷰가 새 탭으로 열렸어.||"고양이"랑 "츄르" 점 사이에 선이 보이지? 방금 만든 링크야. 점이 작아서 이름이 안 보이면 마우스 휠을 굴려서 확대해 봐.||다른 점들은 볼트에 있는 다른 노트들이야. 어디에도 이어지지 않은 노트는 점만 혼자 떠 있어.',
       },
     },
+    BIG_VAULT,
     { say: { ko: '지금은 네가 직접 이었지만, 위키를 만들면 이 링크를 AI 가 대신 걸어 줘.||노트가 쌓일수록 이 그림에 선이 점점 많아질 거야.||그래프 뷰는 다 봤으면 위쪽 탭의 X 를 눌러 닫으면 돼.' } },
     { do: 'unpoint' },
     {
@@ -518,4 +543,4 @@ const A5 = {
   ],
 };
 
-module.exports = { A0, A1, A2, A3, A4, A5, COURSE_A: [A0, A1, A2, A3, A4, A5], GRAPH_RIBBON };
+module.exports = { A0, A1, A2, A3, A4, A5, COURSE_A: [A0, A1, A2, A3, A4, A5], GRAPH_RIBBON, BIG_VAULT };

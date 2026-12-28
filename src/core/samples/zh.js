@@ -276,6 +276,25 @@ wiki 里有哪些笔记，一行一篇。AI 每次 ingest 都会更新它，被�
 `),
 ];
 
+const INDEX3 = `# 目录（index.md）
+
+wiki 里有哪些笔记，一行一篇。AI 每次 ingest 都会更新它，被提问时最先看这里。
+
+## 摘要（sources）
+- [[01-什么是个人维基]] — 记在脑子外面、拿出来用的第二大脑
+- [[02-为什么大家都失败]] — 把收集当成懂、体系太宏大、维护靠人
+- [[03-怎么让 AI 来做]] — 分成 raw/wiki，再 ingest · query · lint
+
+## 概念（concepts）
+- [[个人维基]] — 记下来 + 连起来。目的是拿出来用
+- [[拿出来用]] — 只存不找，就等于没有
+- [[每日记录]] — 一天一行
+- [[收藏家谬误]] — 收集 ≠ 懂
+- [[维护]] — 个人维基真正死掉的地方
+- [[LLM 维基]] — 由 AI 来维护的个人维基
+- [[关系图谱]] — 把链接画成点和线
+`;
+
 // ── 3편까지 (每日记录이 1편과 어긋나고, 关系图谱 노트는 아무도 링크하지 않는다 → B6 lint 거리) ──
 const STAGE3 = [
   put(
@@ -294,29 +313,13 @@ const STAGE3 = [
   put(C_LLMW, N.llmw3()),
   put(C_GRAPH, N.graph()),
   put(C_DAILY, N.daily3()),
-  put(INDEX, `# 目录（index.md）
-
-wiki 里有哪些笔记，一行一篇。AI 每次 ingest 都会更新它，被提问时最先看这里。
-
-## 摘要（sources）
-- [[01-什么是个人维基]] — 记在脑子外面、拿出来用的第二大脑
-- [[02-为什么大家都失败]] — 把收集当成懂、体系太宏大、维护靠人
-- [[03-怎么让 AI 来做]] — 分成 raw/wiki，再 ingest · query · lint
-
-## 概念（concepts）
-- [[个人维基]] — 记下来 + 连起来。目的是拿出来用
-- [[拿出来用]] — 只存不找，就等于没有
-- [[每日记录]] — 一天一行
-- [[收藏家谬误]] — 收集 ≠ 懂
-- [[维护]] — 个人维基真正死掉的地方
-- [[LLM 维基]] — 由 AI 来维护的个人维基
-- [[关系图谱]] — 把链接画成点和线
-`),
+  put(INDEX, INDEX3),
   append(LOG, `- ingest · ${R3} → 摘要 1，新增概念 2（LLM 维基 · 关系图谱），每日记录笔记已更新，目录已更新
 `),
 ];
 
 // ── B5 물어보기 ──
+// 출처와 답 속 [[링크]] 는 2편까지 요리한 위키에 있는 노트만 쓴다 (tests/run.js 가 본다)
 const QUERY = [
   {
     q: '个人维基为什么会失败？',
@@ -326,20 +329,27 @@ const QUERY = [
 2. **宏大的体系** — 十二个文件夹、三十个标签。每次放东西都要琢磨，一琢磨就不想放了。
 3. **维护靠人** — 分类、连接、摘要每天都在堆积。一周还行，一个月就不行（[[维护]]）。
 
-所以反过来做就行：体系最小，随手放，整理交给 AI（[[LLM 维基]]）。`,
+所以反过来做就行：体系最小，随手放，整理交给 AI（[[个人维基]]）。`,
     sources: [SUM2, C_COLL, C_MAINT],
     save: 'wiki/answers/个人维基为什么会失败.md',
   },
   {
     q: '每天要做什么？',
-    a: `就一件事：[[每日记录]]。做了什么 · 学到什么 · 备忘，随便记下来就行。
+    a: `就一件事：[[每日记录]]。做了什么 · 学到什么 · 备忘，一天三行，随便记。格式无所谓。
 
-记几行，各篇食材说法不一样 — 第 1 篇说三行，第 3 篇说一行。共同点是“少量、每天”。剩下的（分类、连接、摘要）全部由 AI 来做（[[LLM 维基]]）。`,
-    sources: [C_DAILY, SUM1, SUM3],
+分类、连接、摘要这些[[维护]]每天都在堆积，人来做很快就累了。那些交给 AI。`,
+    sources: [C_DAILY, SUM1, C_MAINT],
     save: 'wiki/answers/每天要做的事.md',
   },
   {
     q: '到底要让 AI 做什么？',
+    // 3편(B6 에서 넣는 재료)을 요리하기 전에는 위키가 모르는 질문이다. SUM3 이 생기면 아래 답을 한다
+    needs: SUM3,
+    none: `**维基里没有。**
+
+我读了目录（index.md）和相关笔记，里面只说把连接的事交给 AI，但没有写要让 AI 做**什么**、**怎么做**。所以我不编造，直接告诉你“没有”。
+
+放进一份讲这个的食材（raw 文件夹里的文件）并烹饪（ingest），从那时起我就能回答了。`,
     a: `三件事（[[LLM 维基]]）。
 
 1. **ingest** — raw 里进来新食材时，读它，写入或修改 wiki 笔记，并更新目录（index）和工作记录（log）。
@@ -352,6 +362,9 @@ const QUERY = [
   },
 ];
 
+// 청소 뒤의 목차: 매일 기록 한 줄이 바뀌고 ingest 가 들어온다
+const INDEX_FIX = INDEX3.replace('- [[每日记录]] — 一天一行\n', '- [[每日记录]] — 少量、每天（三行也好，一行也好）\n') + '- [[ingest]] — 读新食材并更新 wiki 的动作\n';
+
 // ── B6 위키 청소 ──
 const LINT = {
   findings: [
@@ -363,6 +376,7 @@ const LINT = {
     put(C_DAILY, N.dailyFix()),
     put(C_LLMW, N.llmwFix()),
     put(C_INGEST, N.ingest()),
+    put(INDEX, INDEX_FIX),
     append(LOG, `- lint → 解决矛盾 1（每日记录：三行 vs 一行），连上孤立笔记 1（关系图谱），补上缺失概念 1（ingest）
 `),
   ],
@@ -384,9 +398,9 @@ const SCHEMA = {
     put(C_LLMW, N.llmwFix('周末把这一周的备忘放进 raw，只说一句“帮我 ingest”。到了周一，直接问整理好的维基：“上周我们定了什么？”')),
     put(C_GRAPH, N.graph('打开关系图谱，看到“每日记录”这个点上聚了一大堆线。说明它是维基里被连接得最多的核心概念。')),
     put(C_INGEST, N.ingest('把一份会议记录放进 raw，让 AI 做 ingest，就会多出一篇摘要笔记，“日程”“设计评审”这类概念笔记里也会补上内容。')),
-    append(LOG, `- 规则变更（概念笔记加例子栏）→ 重新整理已有笔记 · 8 篇概念笔记加上“## 例子”
+    append(LOG, `- 规则变更（概念笔记加例子栏）→ 重新整理已有笔记 · {changed} 篇概念笔记加上“## 例子”
 `),
   ],
 };
 
-module.exports = { RAW, STAGES: { 1: STAGE1, 2: STAGE2, 3: STAGE3 }, QUERY, LINT, SCHEMA, PATHS: { SUM1, SUM2, SUM3, C_DAILY, C_GRAPH, INDEX, LOG } };
+module.exports = { RAW, STAGES: { 1: STAGE1, 2: STAGE2, 3: STAGE3 }, QUERY, LINT, SCHEMA, SOURCES_HEAD: '## 摘要（sources）', CONCEPTS_HEAD: '## 概念（concepts）', ANSWERS_HEAD: '## 回答（answers）', SOURCES_WORD: '出处', PATHS: { SUM1, SUM2, SUM3, C_DAILY, C_GRAPH, INDEX, LOG } };

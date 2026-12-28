@@ -276,6 +276,25 @@ One line for each note in the wiki. The AI updates it on every ingest, and reads
 `),
 ];
 
+const INDEX3 = `# Contents (index.md)
+
+One line for each note in the wiki. The AI updates it on every ingest, and reads it first when you ask a question.
+
+## Summaries (sources)
+- [[01-What a personal wiki is]] — a second brain you write down outside your head and take back out
+- [[02-Why everyone fails]] — collecting mistaken for knowing, a big system, maintenance by hand
+- [[03-How to make the AI do it]] — split into raw/wiki, then ingest · query · lint
+
+## Concepts
+- [[Personal wiki]] — write down + link. The goal is getting it back
+- [[Getting it back]] — saved but can't find it = gone
+- [[Daily log]] — one line a day
+- [[Collector's fallacy]] — collecting ≠ knowing
+- [[Maintenance]] — where a personal wiki really dies
+- [[LLM wiki]] — a personal wiki that an AI maintains
+- [[Graph view]] — links as dots and lines
+`;
+
 // ── 3편까지 (Daily log 가 1편과 어긋나고, Graph view 노트는 아무도 링크하지 않는다 → B6 lint 거리) ──
 const STAGE3 = [
   put(
@@ -294,29 +313,13 @@ const STAGE3 = [
   put(C_LLMW, N.llmw3()),
   put(C_GRAPH, N.graph()),
   put(C_DAILY, N.daily3()),
-  put(INDEX, `# Contents (index.md)
-
-One line for each note in the wiki. The AI updates it on every ingest, and reads it first when you ask a question.
-
-## Summaries (sources)
-- [[01-What a personal wiki is]] — a second brain you write down outside your head and take back out
-- [[02-Why everyone fails]] — collecting mistaken for knowing, a big system, maintenance by hand
-- [[03-How to make the AI do it]] — split into raw/wiki, then ingest · query · lint
-
-## Concepts
-- [[Personal wiki]] — write down + link. The goal is getting it back
-- [[Getting it back]] — saved but can't find it = gone
-- [[Daily log]] — one line a day
-- [[Collector's fallacy]] — collecting ≠ knowing
-- [[Maintenance]] — where a personal wiki really dies
-- [[LLM wiki]] — a personal wiki that an AI maintains
-- [[Graph view]] — links as dots and lines
-`),
+  put(INDEX, INDEX3),
   append(LOG, `- ingest · ${R3} → 1 summary, 2 new concepts (LLM wiki · Graph view), Daily log note updated, contents updated
 `),
 ];
 
 // ── B5 물어보기 ──
+// 출처와 답 속 [[링크]] 는 2편까지 요리한 위키에 있는 노트만 쓴다 (tests/run.js 가 본다)
 const QUERY = [
   {
     q: 'Why do personal wikis fail?',
@@ -326,20 +329,27 @@ const QUERY = [
 2. **A big system** — twelve folders, thirty tags. You hesitate every time you add something, and the more you hesitate, the less you add.
 3. **Maintenance by hand** — sorting, linking and summarizing pile up every day. You can keep it up for a week, but not for a month ([[Maintenance]]).
 
-So do it the other way around: a tiny system, add things any old way, and let the AI tidy up ([[LLM wiki]]).`,
+So do it the other way around: a tiny system, add things any old way, and let the AI tidy up ([[Personal wiki]]).`,
     sources: [SUM2, C_COLL, C_MAINT],
     save: 'wiki/answers/Why personal wikis fail.md',
   },
   {
     q: 'What do I do every day?',
-    a: `Just one thing: the [[Daily log]]. Write down what you did · what you learned · a memo, any way you like.
+    a: `Just one thing: the [[Daily log]]. Write down what you did · what you learned · a memo, three lines a day, any way you like. The format doesn't matter.
 
-How many lines depends on the ingredient — article 1 says three lines, article 3 says one line. Both agree on "a little, every day". Everything else (sorting, linking, summarizing) is done by the AI ([[LLM wiki]]).`,
-    sources: [C_DAILY, SUM1, SUM3],
+Sorting, linking and summarizing — the [[Maintenance]] — pile up every day and wear people out. Leave that to the AI.`,
+    sources: [C_DAILY, SUM1, C_MAINT],
     save: 'wiki/answers/What to do every day.md',
   },
   {
     q: 'What exactly do I have the AI do?',
+    // 3편(B6 에서 넣는 재료)을 요리하기 전에는 위키가 모르는 질문이다. SUM3 이 생기면 아래 답을 한다
+    needs: SUM3,
+    none: `**The wiki doesn't have it.**
+
+I read the contents (index.md) and the related notes. They say to leave the linking to the AI, but nothing says **what** to have it do or **how**. So instead of making something up, I'm telling you it isn't there.
+
+Add an ingredient (a file in the raw folder) that covers it, cook (ingest) it, and I'll be able to answer from then on.`,
     a: `Three things ([[LLM wiki]]).
 
 1. **ingest** — when a new ingredient lands in raw, read it, write or update wiki notes, and update the contents (index) and the work log (log).
@@ -352,6 +362,9 @@ The rules live in one file, AGENTS.md, and the AI reads it first every time.`,
   },
 ];
 
+// 청소 뒤의 목차: 매일 기록 한 줄이 바뀌고 ingest 가 들어온다
+const INDEX_FIX = INDEX3.replace('- [[Daily log]] — one line a day\n', '- [[Daily log]] — a little, every day (three lines or one)\n') + '- [[ingest]] — read new ingredients and update the wiki\n';
+
 // ── B6 위키 청소 ──
 const LINT = {
   findings: [
@@ -363,6 +376,7 @@ const LINT = {
     put(C_DAILY, N.dailyFix()),
     put(C_LLMW, N.llmwFix()),
     put(C_INGEST, N.ingest()),
+    put(INDEX, INDEX_FIX),
     append(LOG, `- lint → 1 contradiction resolved (Daily log: three lines vs one line), 1 orphan linked (Graph view), 1 missing concept added (ingest)
 `),
   ],
@@ -384,9 +398,9 @@ const SCHEMA = {
     put(C_LLMW, N.llmwFix('On the weekend, you drop this week\'s memos into raw and just say "ingest this". On Monday, you ask the tidy wiki "What did we decide last week?"')),
     put(C_GRAPH, N.graph('You open the Graph view and see lots of lines crowding into the "Daily log" dot. That means it\'s the central concept the wiki links to most often.')),
     put(C_INGEST, N.ingest('You drop one set of meeting notes into raw and run ingest. One summary note appears, and concept notes like "Schedule" and "Design review" get new content too.')),
-    append(LOG, `- rules changed (Example section in concept notes) → re-tidied existing notes · "## Example" added to 8 concept notes
+    append(LOG, `- rules changed (Example section in concept notes) → re-tidied existing notes · "## Example" added to {changed} concept notes
 `),
   ],
 };
 
-module.exports = { RAW, STAGES: { 1: STAGE1, 2: STAGE2, 3: STAGE3 }, QUERY, LINT, SCHEMA, PATHS: { SUM1, SUM2, SUM3, C_DAILY, C_GRAPH, INDEX, LOG } };
+module.exports = { RAW, STAGES: { 1: STAGE1, 2: STAGE2, 3: STAGE3 }, QUERY, LINT, SCHEMA, SOURCES_HEAD: '## Summaries (sources)', CONCEPTS_HEAD: '## Concepts', ANSWERS_HEAD: '## Answers', SOURCES_WORD: 'Sources', PATHS: { SUM1, SUM2, SUM3, C_DAILY, C_GRAPH, INDEX, LOG } };
